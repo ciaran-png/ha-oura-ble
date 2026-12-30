@@ -20,8 +20,10 @@ from homeassistant.helpers import (
     entity_registry as er,
     issue_registry as ir,
 )
+from homeassistant.helpers.storage import Store
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
+from homeassistant.util.file import WriteError
 
 from .helpers import Clock, MockConfigEntry, async_fire_time_changed, paired_entry
 from .invented import DAY, HOUR, MINUTE, Diary
@@ -725,6 +727,21 @@ async def test_unloading_while_the_link_ends(
             assert ring.client
             assert await hass.config_entries.async_unload(entry.entry_id)
     assert ring.client is None
+
+
+async def test_unloading_while_nothing_can_be_saved(
+    hass: HomeAssistant,
+    ring: SimulatedRing,
+    set_up: SetUp,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Home Assistant 2027.1 raises the error. Earlier releases only log it."""
+    entry = await set_up(ring)
+    no_space = WriteError("No space left on device")
+    with patch.object(Store, "_async_write_data", side_effect=no_space):
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    assert "No space left on device" in caplog.text
 
 
 async def test_a_restart(

@@ -21,6 +21,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
+from homeassistant.util.file import WriteError
 
 from . import history
 from .const import CONF_ADDRESSES, CONF_KEY, CONF_RING, CONF_SOURCE, DOMAIN, WEAKEST
@@ -112,7 +113,11 @@ class OuraCoordinator(DataUpdateCoordinator[Memory]):
     async def async_stop(self) -> None:
         """End a visit that is going on, and keep what it brought."""
         await self._async_end_visit()
-        await self._storage.async_save(self.data.dump())
+        try:
+            await self._storage.async_save(self.data.dump())
+        except WriteError as err:
+            # Raised from Home Assistant 2027.1 on. The ring is let go all the same.
+            _LOGGER.error("What the ring said could not be saved: %s", err)
         for issue in ("not_paired", "not_read"):
             self._async_tell_about(issue, False)
 
