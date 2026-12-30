@@ -52,8 +52,13 @@ class Clock:
     """The time as the integration sees it. It stands still until a test moves it."""
 
     def __init__(self) -> None:
-        """Start now."""
-        self._time, self._monotonic = float(int(time.time())), time.monotonic()
+        """Start at the last full minute.
+
+        With whole seconds, sums are exact. And no test depends on the second at
+        which it happens to begin.
+        """
+        self._time = float(time.time() // 60 * 60)
+        self._monotonic = float(int(time.monotonic()))
 
     def time(self) -> float:
         """Return the seconds since 1970."""

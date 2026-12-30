@@ -147,7 +147,8 @@ async def test_nothing_is_written_twice(
     rows = await written(hass, entry)
     assert len(rows["night_time_in_bed"]) >= 3
     for found in rows.values():
-        starts = [start for start, *_ in found]
+        # Not by the clock on the wall: once a year it shows an hour twice.
+        starts = [start.timestamp() for start, *_ in found]
         assert len(starts) == len(set(starts))
 
     for start_over in (False, True):
