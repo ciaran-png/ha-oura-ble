@@ -57,7 +57,7 @@ class Memory:
         if stored is None:
             return cls()
         # JSON has no tuples.
-        return cls(
+        memory = cls(
             **stored
             | {
                 "records": dict.fromkeys(_unpack(b64decode(stored["records"]))),
@@ -66,6 +66,9 @@ class Memory:
                 "night": stored["night"] and tuple(stored["night"]),
             }
         )
+        # Version 0.1.0 did not note where its records begin.
+        memory._begin(list(memory.records))
+        return memory
 
     def dump(self) -> dict[str, Any]:
         """Return what is to be stored."""
@@ -75,15 +78,18 @@ class Memory:
 
     def add(self, events: list[Event], position: int) -> bool:
         """Take records and the position for the next visit. Tell if any are new."""
+        self._begin(events)
+        before = self.position, len(self.records)
+        self.records |= dict.fromkeys(e for e in events if e[1] in _USED)
+        self.position = position
+        return before != (self.position, len(self.records))
+
+    def _begin(self, events: list[Event]) -> None:
         if self.since is None and events:
             # The ring has overwritten what came before its oldest record, unless
             # it began with it.
             tick, kind, _ = events[0]
             self.since = 0 if kind == Kind.RESTART else tick
-        before = self.position, len(self.records)
-        self.records |= dict.fromkeys(e for e in events if e[1] in _USED)
-        self.position = position
-        return before != (self.position, len(self.records))
 
     def note(self, newest: list[int], now: float) -> None:
         """Take note of the newest record of a ring that was read to its end.

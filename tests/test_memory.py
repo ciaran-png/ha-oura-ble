@@ -57,6 +57,19 @@ def test_a_restart_changes_nothing() -> None:
     assert again == memory
 
 
+def test_what_the_first_version_stored() -> None:
+    """It did not note where its records begin. The night goes on all the same."""
+    records = nights(1).records
+    half = len(records) // 2
+    memory = Memory()
+    memory.add(records[:half], 1)
+    memory = Memory.load(json.loads(json.dumps(memory.dump() | {"since": None})))
+    memory.add(records[half:], 2)
+    memory.show(memory.digest(UP + HOUR, UTC), complete=True)
+    assert memory.night
+    assert memory.night[1]["time_in_bed"] == 8
+
+
 def test_records_that_come_again_are_kept_once() -> None:
     records = nights(1).records
     memory = Memory()

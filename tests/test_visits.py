@@ -218,8 +218,11 @@ async def test_a_ring_that_falls_silent(
             patch("habluetooth.base_scanner.monotonic_time_coarse", return_value=later),
             patch("habluetooth.manager.monotonic_time_coarse", return_value=later),
         ):
-            async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=hour))
-            await hass.async_block_till_done()
+            # One check drops the old advertisements, another one looks what is left.
+            # Which of them comes first is chance.
+            for _ in range(2):
+                async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=hour))
+                await hass.async_block_till_done()
         assert state(hass, "on_charger") == expected
 
 
