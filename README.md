@@ -134,7 +134,7 @@ On Home Assistant 2026.10, with HACS:
 
 1. In HACS, open the menu, choose **Custom repositories** and add
    `https://github.com/ciaran-png/ha-oura-ble` as an **Integration**.
-2. Install **Oura Ring BLE** and restart Home Assistant.
+2. Open **Oura Ring BLE**, choose **Download** and restart Home Assistant.
 
 ### Manual
 
@@ -241,6 +241,8 @@ delete them too, go to **Settings > Tools > Statistics** and search for the name
 of the ring.
 
 ## Development
+
+This needs Python 3.14.2 or newer.
 
 ```
 pip install -r requirements_test.txt

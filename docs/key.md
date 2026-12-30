@@ -25,7 +25,10 @@ everything that is on your phone unprotected on the computer.
 ## 2. Run the key finder
 
 Open [find_ring_key.py](../tools/find_ring_key.py), choose **Download raw
-file**, and run it in a terminal. It needs Python 3.9 or newer.
+file**, and run it in a terminal. It needs Python 3.9 or newer. It has not been
+tried with a real backup yet, so please
+[report](https://github.com/ciaran-png/ha-oura-ble/issues/new/choose) how it
+goes, without the key.
 
 - **Mac:** `python3 ~/Downloads/find_ring_key.py`
 
