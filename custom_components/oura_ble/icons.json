@@ -1,0 +1,64 @@
+{
+  "entity": {
+    "binary_sensor": {
+      "on_charger": {
+        "default": "mdi:battery-charging-wireless"
+      }
+    },
+    "button": {
+      "read_now": {
+        "default": "mdi:sync"
+      }
+    },
+    "sensor": {
+      "average_sleeping_heart_rate": {
+        "default": "mdi:heart-pulse"
+      },
+      "awake_in_bed": {
+        "default": "mdi:eye-outline"
+      },
+      "blood_oxygen": {
+        "default": "mdi:water-percent"
+      },
+      "deep_sleep": {
+        "default": "mdi:sleep"
+      },
+      "heart_rate": {
+        "default": "mdi:heart-pulse"
+      },
+      "heart_rate_variability": {
+        "default": "mdi:heart-flash"
+      },
+      "last_read": {
+        "default": "mdi:sync"
+      },
+      "light_sleep": {
+        "default": "mdi:sleep"
+      },
+      "lowest_sleeping_heart_rate": {
+        "default": "mdi:heart-minus-outline"
+      },
+      "newest_measurement": {
+        "default": "mdi:clock-outline"
+      },
+      "rem_sleep": {
+        "default": "mdi:sleep"
+      },
+      "respiratory_rate": {
+        "default": "mdi:lungs"
+      },
+      "sleep_end": {
+        "default": "mdi:weather-sunset-up"
+      },
+      "sleep_start": {
+        "default": "mdi:weather-night"
+      },
+      "time_asleep": {
+        "default": "mdi:sleep"
+      },
+      "time_in_bed": {
+        "default": "mdi:bed-clock"
+      }
+    }
+  }
+}

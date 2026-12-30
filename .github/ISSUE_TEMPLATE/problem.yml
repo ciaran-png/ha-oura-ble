@@ -1,0 +1,47 @@
+name: Problem
+description: Something that worked before has stopped, or a value is wrong.
+title: "Problem: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If this is your first report about your ring, the [ring report](https://github.com/ciaran-png/ha-oura-ble/issues/new?template=ring_report.yml) form asks the right questions.
+
+        **Do not post the key of your ring.** Nobody needs your measurements here either, or any Bluetooth address.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, what happened instead, and since when. If a value is wrong, say in which way. The number itself is not needed.
+    validations:
+      required: true
+  - type: input
+    id: ring
+    attributes:
+      label: Ring and Bluetooth
+      placeholder: "Oura Ring 4, through an ESPHome proxy"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: "Home Assistant 2026.12.3, Oura Ring BLE 0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Lines of the Home Assistant log that mention oura_ble, if there are any. Take out Bluetooth addresses.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: On the device page, choose Download diagnostics and drag the file here. It contains no key, no address and no measurements.
+    validations:
+      required: false

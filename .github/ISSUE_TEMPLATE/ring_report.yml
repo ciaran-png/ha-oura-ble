@@ -1,0 +1,84 @@
+name: Ring report
+description: Say how the integration does with your ring, whether it works or not.
+title: "Ring report: "
+labels: ["ring report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Reports are how this project finds out what works.
+
+        **Do not post the key of your ring.** Nobody needs your measurements here either, or any Bluetooth address.
+  - type: dropdown
+    id: ring
+    attributes:
+      label: Ring
+      options:
+        - Oura Ring Gen 3
+        - Oura Ring 4
+        - Oura Ring 5
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware of the ring
+      description: As shown on the device page in Home Assistant, or in the Oura app.
+    validations:
+      required: false
+  - type: dropdown
+    id: bluetooth
+    attributes:
+      label: How Bluetooth reaches Home Assistant
+      options:
+        - ESPHome Bluetooth proxy
+        - Bluetooth adapter in the Home Assistant machine
+        - Another kind of proxy
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: pairing
+    attributes:
+      label: Did the ring pair with Home Assistant?
+      options:
+        - "Yes"
+        - No, it refused
+        - No, it was not found or not reached
+    validations:
+      required: true
+  - type: dropdown
+    id: app
+    attributes:
+      label: Does the Oura app still sync with the ring?
+      options:
+        - Yes, by itself
+        - Yes, after I did something (please say what, below)
+        - "No"
+        - I do not use the app with this ring
+        - Not checked yet
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What works, and what does not
+      description: For example, which sensors stay unknown, and whether last night looks like in the app.
+    validations:
+      required: false
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Home Assistant and this integration. For an ESPHome proxy, also ESPHome and the kind of board.
+      placeholder: "Home Assistant 2026.12.3, Oura Ring BLE 0.1.0, ESPHome 2026.12.0 on an ESP32"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: On the device page, choose Download diagnostics and drag the file here. It contains no key, no address and no measurements.
+    validations:
+      required: false

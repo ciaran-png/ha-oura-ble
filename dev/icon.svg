@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>A plain ring</title>
+  <g transform="rotate(-20 256 256)">
+    <!-- The band in front -->
+    <path fill="#6f7fae" d="M36 214v84a220 150 0 0 0 440 0v-84a220 150 0 0 1-440 0z"/>
+    <!-- The inside at the back -->
+    <path fill="#3d4a73" d="M77.3 260.1a192 126 0 1 1 357.4 0a188 122 0 0 0-357.4 0z"/>
+    <!-- The rim -->
+    <path fill="#a9b5d6" fill-rule="evenodd" d="M36 214a220 150 0 1 1 440 0a220 150 0 1 1-440 0zM68 214a188 122 0 1 0 376 0a188 122 0 1 0-376 0z"/>
+  </g>
+</svg>
