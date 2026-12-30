@@ -13,7 +13,13 @@ from custom_components.oura_ble import protocol
 from custom_components.oura_ble.const import DOMAIN
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth.api import _get_manager
-from homeassistant.config_entries import SOURCE_IGNORE, SOURCE_RECONFIGURE, SOURCE_USER
+from homeassistant.config_entries import (
+    SOURCE_IGNORE,
+    SOURCE_RECONFIGURE,
+    SOURCE_USER,
+    ConfigEntryDisabler,
+    ConfigEntryState,
+)
 from homeassistant.core import HomeAssistant
 
 from .helpers import Clock, MockConfigEntry
@@ -295,6 +301,24 @@ async def test_a_ring_that_cannot_be_reached(
     assert ring.client is None
 
 
+@pytest.mark.parametrize("error", [BrokenPipeError, EOFError, AttributeError, KeyError])
+async def test_an_error_of_another_kind(
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    caplog: pytest.LogCaptureFixture,
+    error: type[Exception],
+) -> None:
+    """The Bluetooth service of the system has ended, or worse. The dialog goes on."""
+    adapter.hear(ring)
+    with patch.object(SimulatedClient, "connect", side_effect=error):
+        form = await pick(hass, await to_the_rings(hass, await by_hand(hass)), ring)
+    assert (form["step_id"], form["errors"]) == ("place_ring", {"base": "not_reached"})
+    assert error.__name__ in caplog.text
+    done = await pick(hass, await answer(hass, form), ring)
+    assert done["type"] == "create_entry"
+
+
 async def test_a_ring_that_is_gone_when_it_is_picked(
     hass: HomeAssistant, adapter: SimulatedAdapter, ring: SimulatedRing, clock: Clock
 ) -> None:
@@ -341,6 +365,22 @@ async def test_several_rings(
         assert list(ring.paired) == [other.source]
         assert not (stranger.received or silent.received or left.received)
         assert not (stranger.paired or silent.paired or left.paired)
+
+
+async def test_the_card_tells_which_ring_it_is(
+    hass: HomeAssistant, adapter: SimulatedAdapter, ring: SimulatedRing
+) -> None:
+    """There may be several, and the ring next door is not the owner's."""
+    adapter.hear(ring, rssi=-48)
+    adapter.hear(SimulatedRing(tag=0x5A, address="5B:00:00:00:00:02"), rssi=-83)
+    await settle(hass)
+    assert {
+        flow["context"]["title_placeholders"]["name"]
+        for flow in hass.config_entries.flow.async_progress()
+    } == {
+        "Oura Ring, -48 dBm, heard by Bedroom proxy",
+        "Oura Ring, -83 dBm, heard by Bedroom proxy",
+    }
 
 
 async def test_the_card_follows_the_ring(
@@ -426,6 +466,39 @@ async def test_what_is_not_a_ring(
     assert form["errors"] == {"base": "not_heard"}
 
 
+@pytest.mark.parametrize("data", ["0362a501", "0440", "0462a5010203", "0562a501"])
+async def test_a_ring_that_announces_itself_in_another_way(
+    hass: HomeAssistant, adapter: SimulatedAdapter, ring: SimulatedRing, data: str
+) -> None:
+    """How a Gen 3 writes its company data is not known. Its service is."""
+    adapter.rings[ring.address] = ring
+    adapter.hear_device(ring.address, bytes.fromhex(data))
+    await settle(hass)
+    assert len(cards(hass)) == 1
+    adapter.hear_device(ring.address, bytes.fromhex(data))
+    form = await to_the_rings(hass, await by_hand(hass))
+    assert form["step_id"] == "pick_ring"
+
+
+@pytest.mark.parametrize(
+    ("rssi", "said"), [(-85, None), (-86, "weak_signal"), (-94, "weak_signal")]
+)
+async def test_a_ring_that_is_too_far_away(
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    rssi: int,
+    said: str | None,
+) -> None:
+    """It can be set up, but it would not be read by itself."""
+    adapter.hear(ring, rssi)
+    form = await to_the_rings(hass, await by_hand(hass))
+    done = await pick(hass, form, ring)
+    assert (done["type"], done["description"]) == ("create_entry", said)
+    if said:
+        assert done["description_placeholders"]["signal"] == f"{rssi} dBm"
+
+
 async def test_two_cards_for_two_models(
     hass: HomeAssistant, adapter: SimulatedAdapter, ring: SimulatedRing
 ) -> None:
@@ -451,22 +524,108 @@ async def test_a_second_ring(
     # The first one is not in the list.
     assert offered(form) == ["-50 dBm, heard by Bedroom proxy"]
     done = await pick(hass, form, second)
-    assert done["type"] == "create_entry"
+    # The graphs of the two have different names.
+    assert (done["type"], done["title"]) == ("create_entry", "Oura Ring 2")
     assert len(hass.config_entries.async_entries(DOMAIN)) == 2
 
 
-async def test_the_same_ring_twice(
-    hass: HomeAssistant, adapter: SimulatedAdapter, ring: SimulatedRing, set_up: SetUp
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_only_rings_that_are_known_already(
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    set_up: SetUp,
+    disabled: bool,
 ) -> None:
-    """Another adapter may still hear it under an address that nobody knows."""
+    """It is not Bluetooth that is to blame."""
     entry = await set_up(ring)
+    if disabled:
+        await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+    adapter.hear(ring)
+    await settle(hass)
+    form = await to_the_rings(hass, await by_hand(hass))
+    assert (form["step_id"], form["errors"]) == ("place_ring", {"base": "only_known"})
+    second = SimulatedRing(ring=b"other!", address="5B:00:00:00:00:02")
+    adapter.hear(second)
+    form = await answer(hass, form)
+    assert (await pick(hass, form, second))["type"] == "create_entry"
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("key", [KEY, OTHER_KEY])
+async def test_the_same_ring_twice(
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    set_up: SetUp,
+    clock: Clock,
+    key: bytes,
+    disabled: bool,
+) -> None:
+    """It was reset, or another adapter hears it under an address nobody knows.
+
+    The ring has accepted the key and paired, so that is not thrown away.
+    """
+    entry = await set_up(ring)
+    ring.refuses_to_pair = True
     ring.paired.clear()
+    adapter.hear(ring)
+    await settle(hass)
+    assert entry.runtime_data.data.unpaired
+    if disabled:
+        await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+    ring.refuses_to_pair = False
+    ring.key = key
     ring.address = "5B:00:00:00:00:02"
     adapter.hear(ring)
-    form = await to_the_rings(hass, await by_hand(hass))
+    form = await to_the_rings(hass, await by_hand(hass), key)
     done = await pick(hass, form, ring)
-    assert (done["type"], done["reason"]) == ("abort", "already_configured")
-    assert entry.data["addresses"] == ["4A:00:00:00:00:01", OWN]
+    assert (done["type"], done["reason"]) == ("abort", "already_configured_updated")
+    assert hass.config_entries.async_entries(DOMAIN) == [entry]
+    assert entry.data["addresses"] == ["5B:00:00:00:00:02", OWN]
+    assert entry.data["auth_key"] == key.hex()
+    await settle(hass)
+    if disabled:
+        assert entry.state is ConfigEntryState.NOT_LOADED
+        await hass.config_entries.async_set_disabled_by(entry.entry_id, None)
+    adapter.hear(ring)
+    await settle(hass)
+    assert entry.runtime_data.data.last_read
+
+
+@pytest.mark.parametrize("step", ["form", "searching", "checking_key"])
+async def test_a_ring_that_is_removed_meanwhile(
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    set_up: SetUp,
+    caplog: pytest.LogCaptureFixture,
+    step: str,
+) -> None:
+    """In another window. The dialog ends and says so."""
+    entry = await set_up(ring)
+    adapter.hear(ring)
+    configure = hass.config_entries.flow.async_configure
+    flow: Any = await entry.start_reconfigure_flow(hass)
+    form: Any = await answer(hass, flow)
+    if step == "checking_key":
+        form = await answer(hass, form)
+    given = {"address": ring.address} if step == "checking_key" else {}
+    if step != "form":
+        form = await configure(flow["flow_id"], given)
+        assert (form["type"], form["step_id"]) == ("progress", step)
+    await hass.config_entries.async_remove(entry.entry_id)
+    if step == "form":
+        form = await configure(flow["flow_id"], {})
+    while form["type"] == "progress":
+        await hass.async_block_till_done()
+        form = await configure(flow["flow_id"])
+    assert (form["type"], form["reason"]) == ("abort", "ring_removed")
+    assert "Unexpected error" not in caplog.text
 
 
 async def test_closing_the_dialog_ends_the_link(
@@ -522,6 +681,8 @@ async def test_a_new_key(
     assert form["errors"] == {"auth_key": "wrong_key"}
     done = await pick(hass, await to_the_rings(hass, form, OTHER_KEY), ring)
     assert (done["type"], done["reason"]) == ("abort", "reauth_successful")
+    # The text is the integration's own.
+    assert "translation_domain" not in done
     await settle(hass)
     assert entry.data["auth_key"] == OTHER_KEY.hex()
     assert entry.data["addresses"] == ["5B:00:00:00:00:02", OWN]
@@ -566,6 +727,7 @@ async def test_a_new_place(
         assert offered(form) == ["On its charger, -50 dBm, heard by Kitchen proxy"]
         done = await pick(hass, form, ring)
         assert (done["type"], done["reason"]) == ("abort", "reconfigure_successful")
+        assert "translation_domain" not in done
         await settle(hass)
         assert entry.data["source"] == other.source
         assert entry.data["addresses"] == ["5B:00:00:00:00:02", OWN]

@@ -3,7 +3,12 @@
 ## Which adapter
 
 The ring's signal is weak, and away from its charger the ring is mostly silent.
-What counts is an adapter or a proxy within about 3 feet of the charger.
+What counts is an adapter or a proxy right next to the charger. By itself, Home
+Assistant reads the ring only if its signal is -85 dBm or closer to 0. The setup
+shows the signal. Two or three feet can already be too far: another project
+[measured](https://github.com/skontzias1/oura-ring-local-home-assistant/blob/main/docs/setup.md)
+-90 to -94 dBm there with an ESP32 whose antenna is printed on the board, and
+-66 dBm right next to it.
 
 | | |
 | --- | --- |

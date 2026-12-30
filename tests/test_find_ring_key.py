@@ -319,19 +319,31 @@ def test_what_to_do_when_there_is_no_key(tmp_path: Path, terminal: Terminal) -> 
     code, _, err = terminal.run("--backup", tmp_path / "nowhere")
     assert code == 1
     assert "nowhere" in err
+    # Nobody has looked into this one.
+    make_backup(tmp_path / "3", [("a", NEW, 1)], password=PASSWORD)
+    terminal.passwords = [""]
+    code, _, err = terminal.run("--backup", tmp_path)
+    assert code == 1
+    assert "skipped and not read" in err
+    assert "no ring key" not in err
 
 
 @pytest.mark.skipif(
     os.name != "posix" or os.geteuid() == 0, reason="needs a folder that is locked"
 )
-def test_a_folder_that_may_not_be_read(tmp_path: Path, terminal: Terminal) -> None:
-    locked = tmp_path / "locked"
-    locked.mkdir()
-    locked.chmod(0)
+@pytest.mark.parametrize("folder", ["MobileSync", "MobileSync/Backup"])
+def test_a_folder_that_may_not_be_read(
+    tmp_path: Path, terminal: Terminal, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("APPDATA", raising=False)
+    support = tmp_path / "Library" / "Application Support"
+    (support / "MobileSync" / "Backup").mkdir(parents=True)
+    (support / folder).chmod(0)
     try:
-        code, _, err = terminal.run("--backup", locked)
+        code, _, err = terminal.run()
     finally:
-        locked.chmod(0o700)
+        (support / folder).chmod(0o700)
     assert code == 1
     assert "Full Disk Access" in err
 

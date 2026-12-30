@@ -131,7 +131,7 @@ async def test_every_hour_has_what_was_measured_in_it(
     }
 
 
-async def test_nothing_is_written_twice(
+async def test_a_counter_far_ahead_hides_nothing(
     recorder_mock: Recorder,
     hass: HomeAssistant,
     adapter: SimulatedAdapter,
@@ -139,7 +139,37 @@ async def test_nothing_is_written_twice(
     set_up: SetUp,
     clock: Clock,
 ) -> None:
-    """Visits that overlap, a restart in between, and the whole ring once more."""
+    """One record is damaged. The next night is written all the same."""
+    now = clock.time()
+    diary = Diary(now - 20 * DAY)
+    diary.clock(now - 10 * HOUR)
+    diary.night(now - 9 * HOUR, now - HOUR)
+    diary.beats(now + 10 * DAY, 60)
+    ring.records = diary.records
+    entry = await set_up(ring)
+    await visit(hass, adapter, ring)
+    clock.forward(DAY)
+    diary.night(now + 15 * HOUR, now + 23 * HOUR)
+    await visit(hass, adapter, ring)
+    rows = (await written(hass, entry))["night_time_in_bed"]
+    assert [mean for _, mean, _, _ in rows] == [8, 8]
+
+
+@pytest.mark.parametrize("days", [0, 172])
+async def test_nothing_is_written_twice(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    set_up: SetUp,
+    clock: Clock,
+    days: int,
+) -> None:
+    """Visits that overlap, a restart in between, and the whole ring once more.
+
+    After 172 days the clocks go back, so one hour of the night comes twice.
+    """
+    clock.forward(days * DAY)
     zone = dt_util.get_default_time_zone()
     ring.records = believable_days(clock.time(), 3, zone).records
     entry = await set_up(ring)
@@ -147,9 +177,10 @@ async def test_nothing_is_written_twice(
     rows = await written(hass, entry)
     assert len(rows["night_time_in_bed"]) >= 3
     for found in rows.values():
-        # Not by the clock on the wall: once a year it shows an hour twice.
         starts = [start.timestamp() for start, *_ in found]
         assert len(starts) == len(set(starts))
+    ones = [start for start, *_ in rows["heart_rate"] if start.hour == 1]
+    assert {start.fold for start in ones} == ({0, 1} if days else {0})
 
     for start_over in (False, True):
         assert await hass.config_entries.async_reload(entry.entry_id)
@@ -185,6 +216,62 @@ async def test_an_hour_that_was_read_halfway(
     (row,) = (await written(hass, entry))["heart_rate"]
     assert row[0].hour == 9
     assert row[1:] == pytest.approx((70, 60, 80), abs=0.1)
+
+
+async def test_a_ring_that_does_not_know_the_time(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    set_up: SetUp,
+    clock: Clock,
+) -> None:
+    """A row cannot be taken back, so nothing is written under a guessed time."""
+    nine = yesterday(clock, 9)
+    diary = Diary(nine - 20 * DAY)
+    diary.restart(nine - 9 * HOUR)
+    diary.night(nine - 8 * HOUR, nine - 2 * HOUR)
+    for minutes in range(10, 190, 10):
+        diary.beats(nine + minutes * MINUTE, 70)
+    ring.records = diary.records
+    entry = await set_up(ring)
+    # It has been on its charger since noon, or longer.
+    for _ in range(3):
+        await visit(hass, adapter, ring)
+        assert await written(hass, entry) == {}
+        clock.forward(HOUR)
+    # The app connects.
+    diary.clock(clock.time() - MINUTE)
+    await visit(hass, adapter, ring)
+    rows = await written(hass, entry)
+    assert [row[0].hour for row in rows["heart_rate"]] == [*range(1, 7), 9, 10, 11]
+    assert [row[1] for row in rows["night_time_in_bed"]] == [6]
+
+
+async def test_a_ring_that_never_knows_the_time(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    set_up: SetUp,
+    clock: Clock,
+) -> None:
+    """Then two visits have to agree about it."""
+    clock.forward(yesterday(clock, 9) + 2 * DAY - clock.time())
+    diary = Diary(clock.time() - 20 * DAY)
+    diary.restart(clock.time())
+    ring.records = diary.records
+    entry = await set_up(ring)
+    # Minutes since the last record, and the hours that are written then
+    for waited, hours in ((5, []), (45, []), (5, [9, 11, 13])):
+        for _ in range(5):
+            clock.forward(10 * MINUTE)
+            diary.beats(clock.time(), 70)
+        clock.forward(waited * MINUTE)
+        await visit(hass, adapter, ring)
+        found = (await written(hass, entry)).get("heart_rate", [])
+        assert [row[0].hour for row in found] == hours
+        clock.forward((70 - waited) * MINUTE)
 
 
 async def test_a_visit_that_breaks_off_is_written_too(
@@ -256,7 +343,7 @@ async def test_the_names(
     clock: Clock,
 ) -> None:
     """The owner's name for the ring tells two rings apart in a graph."""
-    ring.records = believable_days(clock.time(), 1, dt_util.UTC).records
+    ring.records = believable_days(clock.time(), 2, dt_util.UTC).records
     entry = await set_up(ring)
     (device,) = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
     dr.async_get(hass).async_update_device(device.id, name_by_user="Blue ring")

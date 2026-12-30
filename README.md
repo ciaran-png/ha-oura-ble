@@ -19,9 +19,9 @@ measurement under the hour in which it was made.
 
 ## How well is it tested?
 
-**Version 0.1.0 has not been tried with a real ring yet.** It is built on what
-other projects found out about the ring, see [Credits](#credits). The tests run
-it against a simulated ring, on Home Assistant 2026.10.4 and 2026.12.3.
+**It has not been tried with a real ring yet.** It is built on what other
+projects found out about the ring, see [Credits](#credits). The tests run it
+against a simulated ring, on Home Assistant 2026.10.4 and 2026.12.3.
 
 | With a real ring | Result |
 | --- | --- |
@@ -29,6 +29,7 @@ it against a simulated ring, on Home Assistant 2026.10.4 and 2026.12.3.
 | Oura Ring 4 | Not tested yet |
 | Oura Ring 5 | Not tested yet |
 | Next to the Oura app | Not tested yet |
+| A night that the Oura app has not synced | Not tested yet |
 | Through an ESPHome Bluetooth proxy | Not tested yet |
 | Through a Bluetooth adapter in the Home Assistant machine | Not tested yet |
 | Key finder, with a real backup | Not tested yet |
@@ -50,8 +51,8 @@ welcome, whether it works or not.
 - An Oura Ring Gen 3, Oura Ring 4 or Oura Ring 5 that was set up with the Oura
   app.
 - Home Assistant 2026.10 or newer.
-- Bluetooth within about 3 feet of the ring's charger: an adapter in the Home
-  Assistant machine, or an ESP32 as an ESPHome Bluetooth proxy.
+- Bluetooth right next to the ring's charger: an adapter in the Home Assistant
+  machine, or an ESP32 as an ESPHome Bluetooth proxy.
   [Which ones](docs/bluetooth.md#which-adapter)
 - The ring's key. To get it you need, once, the iPhone with the Oura app and a
   Mac or a Windows computer. [How to find the key](docs/key.md)
@@ -61,7 +62,7 @@ welcome, whether it works or not.
 | Sensor | What it shows |
 | --- | --- |
 | Heart rate | The newest one that the ring has stored. The attribute `measured_at` says from when |
-| Sleep start, Sleep end, Time in bed | The longest sleep of the last night, as the ring noticed it. Less than three hours does not count as a night |
+| Sleep start, Sleep end, Time in bed | The longest sleep of the last night, as the ring noticed it. Being awake for less than an hour does not end it. Less than three hours does not count as a night |
 | Average sleeping heart rate, Lowest sleeping heart rate | Of the ring's five-minute averages |
 | Heart rate variability | The average of the night, in milliseconds (RMSSD) |
 | Skin temperature | The median of the night, at the finger. It is not body temperature, and not the difference from your usual temperature that the app shows |
@@ -69,7 +70,7 @@ welcome, whether it works or not.
 | Respiratory rate | The average while asleep |
 | Time asleep, Deep sleep, Light sleep, REM sleep, Awake | As the ring itself sorted the night |
 | Battery | The charge when the ring was last read |
-| On charger | Whether the ring is on its charger. Unknown while the ring is silent |
+| On charger | Whether the ring is on its charger. Unknown while the ring is silent, or if it does not say so |
 | Last read, Newest measurement | When the ring was last read to the end, and how recent its data is |
 
 The button **Read now** reads the ring without waiting for the next turn.
@@ -84,14 +85,24 @@ respiratory rate nor stages, and stages were only seen from an older Gen 3
 firmware. A Ring 5 stores blood oxygen in a form that this integration cannot
 read yet.
 
+### How often the ring has to be on its charger
+
+Home Assistant reads the ring about once an hour while it is on its charger near
+the adapter or proxy. Put it there every day or two: according to other
+projects, a Ring 4 or Ring 5 remembers up to about three days, and a Gen 3 about
+a week.
+
+If the ring was not read to the end for three days, its values become unavailable
+until it is, and a notice appears on the **Settings** page.
+
+According to another project, a Ring 4 announces whether it is on its charger. A
+ring that does not is read whenever it is heard.
+
 ### Graphs with the right times
 
-Home Assistant reads the ring about once an hour while it is on its charger, so
-all values arrive late. In the long-term statistics each one is filed under the
-hour or the night in which it was measured, also the days before you set up the
-ring that it still remembers. According to other projects that is about a week
-on a Gen 3, and an estimated one to three days on a Ring 4. For a Ring 5 it is
-not known.
+All values arrive late. In the long-term statistics each one is filed under the
+hour or the night in which it was measured, also those from before you set up
+the ring, as far as it still remembers them.
 
 To see them, add a **Statistics graph** card and search for the name of the
 ring:
@@ -99,11 +110,17 @@ ring:
 - By the hour: heart rate, heart rate variability, skin temperature, blood
   oxygen, respiratory rate.
 - By the night: average and lowest sleeping heart rate, heart rate variability,
-  skin temperature, blood oxygen, respiratory rate, time in bed, and the sleep
-  stages. Their names end in "per night". Choose **Day** as the period. Sleep
-  start and sleep end are only shown as sensors.
+  skin temperature, blood oxygen, respiratory rate, time in bed, time asleep,
+  deep, light and REM sleep, and awake in bed. Their names end in "per night".
+  Choose **Day** as the period. Sleep start and sleep end are only shown as
+  sensors.
 
-The history of the sensors themselves only shows when a value was read.
+Temperatures are in °C there, also if your Home Assistant uses °F. The history
+of the sensors themselves only shows when a value was read.
+
+The Oura app sets the clock of the ring when it connects. After its battery was
+empty, the ring may not know the time until then. Home Assistant then goes by
+the time of its own visits, and the graphs wait until two of them agree.
 
 ## What it does not do
 
@@ -162,9 +179,13 @@ Home Assistant configuration and restart Home Assistant.
   <img src="docs/images/setup.png" alt="The step of the setup that asks for the key of the ring" width="480">
 </p>
 
-Rings of other people can show up under **Discovered** too. Choose **Ignore**
-for those. A second ring of your own may not show up by itself. Choose **Add
-integration** for it.
+Rings of other people can show up under **Discovered** too. Each card says how
+strong the signal is, and which adapter hears it: the closer to 0, the nearer.
+Choose **Ignore** for those that are not yours.
+
+A second ring of your own may not show up by itself. Choose **Add integration**
+for it. Then give each ring a name on its device page, such as that of its
+wearer: the graphs take it over at the next read.
 
 There are no options. **Reconfigure** in the menu of the ring pairs it again,
 after you moved the charger or changed the adapter, and takes a new key.
@@ -174,15 +195,16 @@ after you moved the charger or changed the adapter, and takes a new key.
 - Home Assistant reads for about five minutes at most, and then leaves the ring
   alone: for a minute if there is more to read, otherwise for an hour. If the
   ring does not answer, it waits for 15 minutes, then longer, up to four hours.
-- Reading removes nothing from the ring. Another project has
-  [read the same night twice](https://github.com/skontzias1/oura-ring-local-home-assistant/blob/main/docs/lessons-learned.md#reading-the-data)
+- As far as other projects know, reading removes nothing from the ring. One of
+  them has [read the same night twice](https://github.com/skontzias1/oura-ring-local-home-assistant/blob/main/docs/lessons-learned.md#reading-the-data)
   from a Gen 3.
 - If the app no longer finds the ring, see
   [what pairing means](docs/bluetooth.md#what-pairing-means), and please report
   it.
 - If you reset the ring or set it up again, it gets a new key. Home Assistant
   then asks for the key, or says that the ring has to be paired again. In that
-  case choose **Reconfigure** and enter the new key there.
+  case choose **Reconfigure** in the menu of the ring and enter the new key
+  there.
 
 For a Gen 3 that is to be used without the Oura app, look at
 [oura-ring-local-home-assistant](https://github.com/skontzias1/oura-ring-local-home-assistant).
@@ -194,12 +216,17 @@ For a Gen 3 that is to be used without the Oura app, look at
 | Ask for the firmware version and for the number that tells this ring from others | `08 03 00 00 00` | First, at every connection |
 | Ask for a challenge | `2f 01 2b` | At every connection, if it is the right ring |
 | Answer it, which proves that Home Assistant has the key | `2f 11 2d` and 16 bytes | Once at every connection |
-| Ask for the battery | `0c 00` | At every reading, and again when part of an answer is late or missing |
+| Ask for the battery | `0c 00` | At every reading. Again if records are late: when the answer comes, no more of them are on the way |
 | Ask for stored records | `10 09`, where to start, how many, `ff ff ff ff` | At every reading, until all are read |
 
 Nothing else can be sent: every request is compared with this list first. Home
 Assistant does not set the ring's clock, change its settings, start
 measurements or delete records.
+
+Other projects also send `28 01 00` before they read. It has the ring work out
+when you slept and record that night. This integration leaves it out, because it
+only reads. So a night may appear only after the Oura app has connected to the
+ring.
 
 ## Privacy
 
@@ -218,16 +245,15 @@ measurements or delete records.
 | The ring is not found | Put it on its charger next to the adapter or proxy, and turn Bluetooth off on the phone for a few minutes. A proxy needs `active: true` |
 | The ring does not pair | See [If the ring does not pair](docs/bluetooth.md#if-the-ring-does-not-pair). Do not reset the ring |
 | The ring does not accept the key | Use a backup that was made after the ring was last set up. If there are other Oura rings nearby, leave only yours on its charger |
-| Values are old | Look at **Last read**. By itself, Home Assistant reads the ring only on its charger, and always through the adapter that it is paired with. **Read now** also works off the charger, if the ring was heard in the last half minute |
-| A value stays unknown | The figures of a night appear after a whole night has been read. If one never appears, your ring may not store it |
+| Values are old or unavailable | Look at **Last read**. The ring is read while it is on its charger, and only by the adapter that it is paired with. Its signal has to be -85 dBm or closer to 0. **Read now** also works off the charger and with a weaker signal, if the ring was heard in the last half minute |
+| A value stays unknown | The figures of a night appear after a whole night has been read, and maybe only after the Oura app has connected to the ring ([why](#what-is-sent-to-the-ring)). If one never appears, your ring may not store it |
 
 If that does not help, please open an
 [issue](https://github.com/ciaran-png/ha-oura-ble/issues/new/choose):
 
 1. Go to **Settings > Devices & services > Oura Ring BLE** and choose **Enable
    debug logging** in the menu.
-2. Do what goes wrong, then turn debug logging off. Your browser downloads the
-   log.
+2. Do what goes wrong, then turn debug logging off and download the log.
 3. On the ring's device page, choose **Download diagnostics**.
 
 The diagnostics are fit to be attached. The log can hold Bluetooth addresses and
@@ -264,6 +290,9 @@ Other people worked out how the ring talks, and shared it. Thank you.
 - [Th0rgal/open_oura](https://github.com/Th0rgal/open_oura) by Thomas Marchand
   (MIT). The requests and the layout of the records, worked out on a Gen 3, a
   Ring 4 and a Ring 5.
+- [danmazzella/open_health](https://github.com/danmazzella/open_health) (MIT),
+  which builds on open_oura. How to notice that the ring's counter has started
+  again, and that a ring may end a night at a short awakening.
 - [skontzias1/oura-ring-local-home-assistant](https://github.com/skontzias1/oura-ring-local-home-assistant)
   (MIT). What it takes to read a Gen 3 through a Bluetooth proxy without losing
   anything.

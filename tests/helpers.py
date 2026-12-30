@@ -6,6 +6,7 @@ helpers under the same names. The test modules import them from here, so this
 is the only place that knows about the two packages.
 """
 
+from datetime import UTC, datetime
 from hashlib import sha256
 from importlib.util import find_spec
 import time
@@ -52,12 +53,12 @@ class Clock:
     """The time as the integration sees it. It stands still until a test moves it."""
 
     def __init__(self) -> None:
-        """Start at the last full minute.
+        """Start on a Wednesday morning in California.
 
         With whole seconds, sums are exact. And no test depends on the second at
         which it happens to begin.
         """
-        self._time = float(time.time() // 60 * 60)
+        self._time = datetime(2026, 5, 13, 16, 41, 30, tzinfo=UTC).timestamp()
         self._monotonic = float(int(time.monotonic()))
 
     def time(self) -> float:

@@ -33,7 +33,8 @@ def async_write(hass: HomeAssistant, ring: str, title: str, found: Digest) -> No
     """Write what was measured under its hour or night.
 
     An hour or a night that is there already is replaced, so reading the same
-    records again changes nothing.
+    records again changes nothing. But none can be taken back, so what has only a
+    guessed time has to wait.
     """
     if RECORDER_DOMAIN not in hass.config.components:
         return
@@ -47,7 +48,7 @@ def async_write(hass: HomeAssistant, ring: str, title: str, found: Digest) -> No
             # At noon, a night belongs to the day of waking up in every time zone.
             _row(datetime.combine(day, time(12), zone).timestamp(), [night[key]])
             for day, night in found.nights.items()
-            if key in night
+            if key in night and day not in found.guessed
         ]
         _async_add(hass, f"{ring}_{key}", name, unit, hours)
         _async_add(hass, f"{ring}_night_{key}", f"{name} per night", unit, nights)

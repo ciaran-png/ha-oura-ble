@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, suppress
 import ctypes
 from getpass import getpass
 import hashlib
@@ -43,6 +43,9 @@ There is no iPhone backup here. Make one first, or say where it is with --backup
 NO_KEY = """\
 There is no ring key in this backup. Is it a backup of the iPhone that the ring
 is set up with?"""
+SKIPPED = """\
+No key was found, but a backup was skipped and not read. Start again and enter
+its password."""
 NO_AES = f"""\
 This backup is encrypted. To read it, the Python package "cryptography" is
 needed. Install it, and start again:
@@ -67,7 +70,13 @@ def usual_folders() -> list[Path]:
     ]
     if appdata := os.environ.get("APPDATA"):
         folders.append(Path(appdata) / "Apple Computer" / "MobileSync" / "Backup")
-    return [folder for folder in folders if folder.is_dir()]
+    found = []
+    for folder in folders:
+        # is_dir() would not tell a missing folder from one that may not be read.
+        with suppress(FileNotFoundError, NotADirectoryError):
+            folder.stat()
+            found.append(folder)
+    return found
 
 
 def find_backups(folders: list[Path]) -> list[Backup]:
@@ -264,6 +273,7 @@ def find_keys(folders: list[Path]) -> tuple[Backup, list[str]]:
     """Return the newest backup that has a key, and what it has."""
     if not (backups := find_backups(folders)):
         raise KeyNotFoundError(NO_BACKUP)
+    skipped = False
     for backup in backups:
         print(f"Reading the backup of {backup}.")
         if backup.encrypted:
@@ -271,13 +281,14 @@ def find_keys(folders: list[Path]) -> tuple[Backup, list[str]]:
                 raise KeyNotFoundError(NO_AES)
             password = getpass("Password of this backup (press Enter to skip it): ")
             if not password:
+                skipped = True
                 continue
             print("This takes a moment.")
             backup.unlock(password)
         if keys := keys_in(backup):
             return backup, keys
         print("There is no ring key in it.")
-    raise KeyNotFoundError(NO_KEY)
+    raise KeyNotFoundError(SKIPPED if skipped else NO_KEY)
 
 
 def main() -> int:

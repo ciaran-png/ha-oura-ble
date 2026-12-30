@@ -13,7 +13,7 @@ from homeassistant.components.bluetooth import (
     BluetoothScannerDevice,
     BluetoothServiceInfoBleak,
 )
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
@@ -23,8 +23,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from . import history
-from .const import CONF_ADDRESSES, CONF_KEY, CONF_RING, CONF_SOURCE, DOMAIN
-from .link import NotPairedError, adapter_name, async_devices, async_visit
+from .const import CONF_ADDRESSES, CONF_KEY, CONF_RING, CONF_SOURCE, DOMAIN, WEAKEST
+from .link import LinkError, NotPairedError, adapter_name, async_devices, async_visit
 from .memory import Memory
 from .protocol import COMPANY_ID, firmware_version, parse_beacon
 from .session import CounterRestartedError, Event, KeyRefusedError, RingError
@@ -43,8 +43,6 @@ LONGEST_PAUSE = 4 * 3600
 HEARD = 30
 # If the ring was not read to its end for this long, something is wrong.
 OVERDUE = 3 * 24 * 3600
-# dBm. A weaker signal is not worth a try.
-WEAKEST = -85
 
 type OuraConfigEntry = ConfigEntry[OuraCoordinator]
 
@@ -65,6 +63,7 @@ class OuraCoordinator(DataUpdateCoordinator[Memory]):
         self.data = Memory()
         # As the ring itself says. None: it was not heard lately.
         self.on_charger: bool | None = None
+        self._weak = False
         self.identifier = (DOMAIN, str(entry.unique_id))
         self.overdue = False
         # For the diagnostics
@@ -82,8 +81,11 @@ class OuraCoordinator(DataUpdateCoordinator[Memory]):
         self._answered = asyncio.Event()
         # The last advertisement that the paired adapter heard
         self._heard: BluetoothServiceInfoBleak | None = None
-        # The newest record that was read, and when that was
-        self._note: tuple[int, float] | None = None
+        # Whether this visit brought anything new, the two newest records that it
+        # saw, and when that was
+        self._brought = False
+        self._newest: list[int] = []
+        self._seen = 0.0
 
     async def async_load(self) -> None:
         """Go on where the last run of Home Assistant stopped."""
@@ -160,15 +162,24 @@ class OuraCoordinator(DataUpdateCoordinator[Memory]):
     @callback
     def _async_heard(self, info: BluetoothServiceInfoBleak) -> None:
         """Visit the ring if that is due and the paired adapter hears it well."""
-        said = parse_beacon(info.manufacturer_data.get(COMPANY_ID, b""))
-        self._async_set_on_charger(said.on_charger if said else None)
+        # Whoever hears it. An adapter that has only half of it says nothing.
+        if said := parse_beacon(info.manufacturer_data.get(COMPANY_ID, b"")):
+            self._async_set_on_charger(said.on_charger)
         if info.source != self.config_entry.data[CONF_SOURCE]:
             return
         self._heard = info
+        weak = info.rssi < WEAKEST
+        if weak and not self._weak and self._due:
+            _LOGGER.debug(
+                "The ring is heard at %s dBm, too weak to be read. It takes %s dBm",
+                info.rssi,
+                WEAKEST,
+            )
+        self._weak = weak
         if (
             self._due
             and self.on_charger is not False
-            and info.rssi >= WEAKEST
+            and not weak
             and not (self._visiting or self._paused or self.data.unpaired)
             and self._refusals < 2
             and (device := self._async_find())
@@ -177,7 +188,12 @@ class OuraCoordinator(DataUpdateCoordinator[Memory]):
 
     @callback
     def _async_gone(self, _info: BluetoothServiceInfoBleak) -> None:
-        self._async_set_on_charger(None)
+        # The adapter may have gone over to another address of the ring.
+        if not any(
+            bluetooth.async_address_present(self.hass, address)
+            for address in self.addresses
+        ):
+            self._async_set_on_charger(None)
 
     @callback
     def _async_set_on_charger(self, on_charger: bool | None) -> None:
@@ -208,8 +224,7 @@ class OuraCoordinator(DataUpdateCoordinator[Memory]):
     async def _async_visit(self, device: BluetoothScannerDevice) -> None:
         """Visit the ring once, and take whatever it brings."""
         self.visits += 1
-        self._note = None
-        start = self.data.position
+        self._brought, self._newest = False, []
         complete = False
         # If Home Assistant stops now, the records so far are not lost.
         self._storage.async_delay_save(self.data.dump, 2 * VISIT)
@@ -218,28 +233,38 @@ class OuraCoordinator(DataUpdateCoordinator[Memory]):
                 self._answered.set()
                 self._refusals = 0
                 self.data.unpaired = False
+                # Nobody has to look for a new key any more.
+                for flow in self.config_entry.async_get_active_flows(
+                    self.hass, {SOURCE_REAUTH}
+                ):
+                    self.hass.config_entries.flow.async_abort(flow["flow_id"])
                 self.data.firmware = firmware_version(visit.firmware)
                 self.data.battery = await visit.session.battery()
-                complete = await visit.session.read(start, self._add, VISIT)
+                complete = await visit.session.read(
+                    self.data.position, self._add, VISIT
+                )
         except RingError as err:
-            _LOGGER.debug("The visit ended early: %s", err)
             self.error = err
+        except Exception as err:
+            _LOGGER.exception("Unexpected error while the ring was read")
+            self.error = LinkError(type(err).__name__)
         finally:
             self._answered.set()
-        await self._async_after_visit(complete, self.data.position != start)
+        await self._async_after_visit(complete)
 
     @callback
     def _add(self, events: list[Event], position: int) -> None:
-        """Keep records and the position after them, both or neither."""
-        self.data.add(events, position)
+        """Keep records and the position for the next visit, both or neither."""
+        self._brought |= self.data.add(events, position)
         if events:
-            self._note = (events[-1][0], time.time())
+            ticks = {*self._newest, *(tick for tick, _, _ in events)}
+            self._newest, self._seen = sorted(ticks)[-2:], time.time()
 
-    async def _async_after_visit(self, complete: bool, brought: bool) -> None:
+    async def _async_after_visit(self, complete: bool) -> None:
         """Work out what is new, when to come again, and what to tell the owner."""
         if isinstance(self.error, CounterRestartedError):
             self.data.start_over()
-            brought = True
+            self._brought = True
         elif isinstance(self.error, NotPairedError):
             self.data.unpaired = True
         elif isinstance(self.error, KeyRefusedError):
@@ -251,16 +276,22 @@ class OuraCoordinator(DataUpdateCoordinator[Memory]):
                 self.config_entry.async_start_reauth(self.hass)
         if complete:
             self.data.last_read = time.time()
-            if self._note:
-                self.data.notes.append(self._note)
-        if complete or brought:
+            if self._newest:
+                self.data.note(self._newest, self._seen)
+        if complete or self._brought:
             self._failures = 0
             pause = BETWEEN_VISITS if complete else CATCHING_UP
         else:
             pause = min(PAUSE * 2**self._failures, LONGEST_PAUSE)
             self._failures += 1
         self.data.next_visit = time.time() + pause
-        if complete or brought:
+        _LOGGER.debug(
+            "Visit %s is over: %s. The next one is due in %s min",
+            self.visits,
+            self.error or ("all was read" if complete else "the ring has more"),
+            pause // 60,
+        )
+        if complete or self._brought:
             found = await self.hass.async_add_executor_job(
                 self.data.digest, time.time(), dt_util.get_default_time_zone()
             )
@@ -268,7 +299,7 @@ class OuraCoordinator(DataUpdateCoordinator[Memory]):
                 self.hass, str(self.config_entry.unique_id), self.ring_name, found
             )
             self.data.show(found, complete=complete)
-            self.data.drop_old(time.time())
+            self.data.drop_old(found.tick, time.time())
         self._storage.async_delay_save(self.data.dump, 1)
         self._async_tell()
         self.async_set_updated_data(self.data)

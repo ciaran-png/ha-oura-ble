@@ -15,8 +15,7 @@ import re
 from typing import NamedTuple
 
 from bleak.backends.client import BaseBleakClient, get_platform_client_backend_type
-from bleak.exc import BleakError
-from bleak_retry_connector import get_device_by_adapter
+from bleak_retry_connector import BLEAK_RETRY_EXCEPTIONS, get_device_by_adapter
 from bleak_retry_connector.bluez import adapter_from_path, address_from_path
 
 from homeassistant.components import bluetooth
@@ -33,6 +32,9 @@ CONNECT_LIMIT = 20
 LINK_LIMIT = 40
 DISCONNECT_LIMIT = 10
 
+# What may go wrong with a link. Not all of it is a BleakError: the Bluetooth
+# service of the system may end meanwhile, or a proxy may not know how to pair.
+_ERRORS = (*BLEAK_RETRY_EXCEPTIONS, OSError, RuntimeError)
 # How the Bluetooth stacks say that the ring turned the pairing down, or that
 # the adapter no longer has it.
 _REFUSALS = (
@@ -111,7 +113,7 @@ async def async_visit(
         try:
             # With a response, so that a refusal is an error and not silence
             await client.write_gatt_char(command, frame, True)
-        except BleakError as err:
+        except _ERRORS as err:
             raise _explain(err) from err
 
     session = Session(write, key, ring)
@@ -123,6 +125,12 @@ async def async_visit(
         pair = True
     elif not pair and not await _is_paired(device):
         raise NotPairedError("this adapter is not paired with the ring")
+    _LOGGER.debug(
+        "Connecting through %s at %s dBm, %s",
+        type(device.scanner).__name__,
+        device.advertisement.rssi,
+        "asking to pair" if pair else "paired before",
+    )
     try:
         try:
             async with asyncio.timeout(LINK_LIMIT):
@@ -134,9 +142,11 @@ async def async_visit(
                 await client.start_notify(
                     answers, lambda data: session.received(bytes(data)), bluez={}
                 )
-        except (BleakError, TimeoutError, NotImplementedError) as err:
+        except _ERRORS as err:
             raise _explain(err) from err
-        yield Visit(session, client.address, await session.unlock())
+        firmware = await session.unlock()
+        _LOGGER.debug("The ring accepted the key")
+        yield Visit(session, client.address, firmware)
     finally:
         await _close(client)
 
@@ -176,13 +186,22 @@ async def _is_paired(device: BluetoothScannerDevice) -> bool:
 
 
 async def _close(client: BaseBleakClient) -> None:
-    if not client.is_connected:
-        return
+    """End the link, also if the visit is stopped meanwhile. A ring has only one."""
+    ending = asyncio.create_task(_disconnect(client))
     try:
-        async with asyncio.timeout(DISCONNECT_LIMIT):
-            await client.disconnect()
-    except (BleakError, TimeoutError) as err:
-        _LOGGER.debug("The link did not end cleanly: %s", err or "timed out")
+        await asyncio.shield(ending)
+    except asyncio.CancelledError:
+        await ending
+        raise
+
+
+async def _disconnect(client: BaseBleakClient) -> None:
+    try:
+        if client.is_connected:
+            async with asyncio.timeout(DISCONNECT_LIMIT):
+                await client.disconnect()
+    except _ERRORS as err:
+        _LOGGER.debug("The link did not end cleanly: %s", _explain(err))
 
 
 def _explain(err: Exception) -> RingError:

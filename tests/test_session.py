@@ -16,9 +16,10 @@ from custom_components.oura_ble.session import (
     OtherRingError,
     RingError,
     Session,
+    in_order,
 )
 
-from .simulated_ring import KEY, RING, SimulatedRing
+from .simulated_ring import KEY, RING, SimulatedRing, as_sent
 
 
 def stored(number: int, seed: int = 1) -> list[Event]:
@@ -118,8 +119,8 @@ async def test_a_visit_that_breaks_off_costs_nothing() -> None:
         reader.most = most
         await reader.finish()
         assert sorted(set(bodies(reader.events))) == bodies(records), most
-        twice = len(reader.events) - len(records)
-        assert twice <= 64 * reader.visits
+        # Every visit goes back to the start of the last answer, and no further.
+        assert len(reader.events) - len(records) <= 128 * reader.visits
 
 
 async def test_records_right_after_a_large_group_are_not_skipped() -> None:
@@ -147,15 +148,13 @@ async def test_a_moment_with_more_records_than_can_be_asked_for() -> None:
     records = [(1000, 0x72, i.to_bytes(2, "big")) for i in range(400)]
     reader = Reader(SimulatedRing([*records, (9000, 0x60, b"last")]))
     assert await reader.visit()
-    read = set(bodies(reader.events))
-    assert b"last" in read
-    assert read >= set(bodies(records[:239]))
+    assert set(bodies(reader.events)) == {*bodies(records[:255]), b"last"}
 
 
 async def test_smaller_answers_until_nothing_is_lost() -> None:
     class Far(SimulatedRing):
         def _stored(self, position: int, most: int) -> list[bytes]:
-            self.loss = float(len(self.requests) <= 4)
+            self.loss = 0.5 * (len(self.requests) <= 4)
             return super()._stored(position, most)
 
     records = [(1000 + 50 * i, 0x60, i.to_bytes(2, "big")) for i in range(1000)]
@@ -311,8 +310,7 @@ async def test_published_records() -> None:
     """Eight records of a Ring 5, and the end of an answer that had as many."""
     names = [f"rec-ring5-{i}" for i in range(2, 10)]
     session, _ = published([*names, "reply-summary"])
-    until = asyncio.get_running_loop().time() + 60
-    events, count, left = await session._batch(0, 64, until)
+    events, count, left = await session._batch(0, 64)
     assert (count, left) == (8, 3742)
     assert [(tick, kind) for tick, kind, _ in events] == [
         (PUBLISHED[name][1]["ring_ts"], PUBLISHED[name][1]["tag"]) for name in names
@@ -351,18 +349,69 @@ async def test_the_visit_ends_in_time() -> None:
     reader = Reader(ring)
     assert not await reader.visit(seconds=0)
     assert reader.position == 0
+    ring.lock()
 
 
-@pytest.mark.parametrize("loss", [0.0, 0.004])
-@pytest.mark.parametrize("where", [40, 62, 63, 64, 65, 500])
-async def test_a_damaged_counter(where: int, loss: float) -> None:
-    """It neither ends the reading nor moves the position."""
+@pytest.mark.parametrize("loss", [0.0, 0.02])
+@pytest.mark.parametrize("where", [40, 62, 64, 899])
+@pytest.mark.parametrize("damaged", [0, 1001, 50_000, 0xEFFFFFF0])
+async def test_a_damaged_counter(where: int, loss: float, damaged: int) -> None:
+    """Too low or too high: it takes no other record with it."""
     records = stored(900)
-    damaged = where.to_bytes(3, "big")
-    reader = Reader(SimulatedRing(records, damages=damaged, loss=loss))
-    await reader.finish(most=5)
-    assert reader.position < 1 << 30
-    assert set(bodies(records)) - set(bodies(reader.events)) <= {damaged}
+    body = where.to_bytes(3, "big")
+    ring = SimulatedRing(records, damages=body, damaged=damaged, loss=loss)
+    reader = Reader(ring)
+    assert await reader.visit()
+    assert reader.position <= records[-1][0]
+    assert set(bodies(records)) - set(bodies(reader.events)) <= {body}
+
+
+@pytest.mark.parametrize("inclusive", [False, True])
+@pytest.mark.parametrize(
+    ("seed", "where", "bit"),
+    [(1, 42, 5), (1, 294, 1), (2, 90, 1), (2, 172, 4), (3, 48, 1), (3, 145, 12)],
+)
+@pytest.mark.parametrize(("most", "visits"), [(1 << 30, 1), (0, 20)])
+async def test_a_counter_with_one_wrong_bit(
+    seed: int, where: int, bit: int, inclusive: bool, most: int, visits: int
+) -> None:
+    """It may look right, but the ring finds nothing under this number.
+
+    So it is no place to go on from, neither in this visit nor in the next.
+    """
+    records = stored(400, seed)
+    ring = SimulatedRing(
+        records,
+        damages=where.to_bytes(3, "big"),
+        damaged=records[where][0] ^ 1 << bit,
+        inclusive=inclusive,
+    )
+    reader = Reader(ring)
+    reader.most = most
+    await reader.finish(visits)
+    assert set(bodies(records)) - set(bodies(reader.events)) <= {ring.damages}
+
+
+def test_two_records_out_of_order() -> None:
+    """Nobody can tell which of them is damaged, so both stay."""
+    a, b, c, d = [(tick, 0x60, b"") for tick in (10, 40, 30, 50)]
+    assert in_order([a, b, c, d], 0) == ([a, c, b, d], 3)
+
+
+async def test_a_record_that_seems_to_be_from_the_future() -> None:
+    """It is stored like that, and what comes after it is read all the same."""
+    records = stored(300)
+    newest = records[-1][0]
+    ring = SimulatedRing([*records, (newest + 10 * 24 * 36_000, 0x60, b"damaged")])
+    reader = Reader(ring)
+    for hour in range(12):
+        assert await reader.visit()
+        ring.records += [
+            (newest + 36_000 * hour + 100 * i, 0x60, bytes((hour, i)))
+            for i in range(1, 80)
+        ]
+    assert await reader.visit()
+    assert set(bodies(ring.records)) == set(bodies(reader.events))
 
 
 async def test_damaged_counters_of_a_real_ring() -> None:
@@ -383,26 +432,161 @@ async def test_damaged_counters_of_a_real_ring() -> None:
 
     reader = Reader(Damaged([(6906561, 0x60, b"a"), (6906620, 0x7E, b"b")]))
     assert await reader.visit()
-    # The next visit asks again from a record that the ring has found.
     assert reader.position == 6906561
     assert bodies(reader.events) == [b"a", b"b"]
 
 
-async def test_a_counter_that_started_again() -> None:
-    reader = Reader(SimulatedRing(stored(100)))
-    reader.position = 50_000_000
+@pytest.mark.parametrize("repeats", [0, 3])
+@pytest.mark.parametrize("position", [50_000_000, 3333])
+async def test_a_counter_that_started_again(position: int, repeats: int) -> None:
+    """The ring is far behind the position, or has passed it already."""
+    records = stored(1500)
+    assert position not in {tick for tick, _, _ in records}
+    reader = Reader(SimulatedRing(records, repeats=repeats))
+    reader.position = position
     with pytest.raises(CounterRestartedError):
         await reader.visit()
-    assert reader.position == 50_000_000
+    assert reader.position == position
+    assert not reader.events
 
 
-async def test_a_ring_that_has_dropped_what_was_not_read() -> None:
-    """It makes room for new records, so the reading goes on with the oldest."""
-    ahead = [(tick + (1 << 29), kind, body) for tick, kind, body in stored(400)]
-    reader = Reader(SimulatedRing(ahead))
-    reader.position = 5000
+async def test_the_ring_has_dropped_what_comes_next() -> None:
+    """It was not read for weeks. That is no counter that started again."""
+    records = stored(1500)
+    reader = Reader(SimulatedRing(records[700:]))
+    reader.position = records[100][0]
     assert await reader.visit()
-    assert sorted(set(bodies(reader.events))) == bodies(ahead)
+    assert bodies(sorted(set(reader.events))) == bodies(records[700:])
+
+
+@pytest.mark.parametrize("days", [100, 179, 181, 250])
+async def test_a_counter_far_ahead_of_the_position(days: int) -> None:
+    """The ring was not read for so long, or counts on from another number."""
+    ring = SimulatedRing(stored(400))
+    reader = Reader(ring)
+    assert await reader.visit()
+    more = [(t + days * 864_000, kind, b"+" + body) for t, kind, body in stored(400)]
+    ring.records += more
+    assert await reader.visit()
+    assert set(bodies(more)) <= set(bodies(reader.events))
+
+
+# What a ring sends in between, too late, or not at all
+
+
+@pytest.mark.parametrize(
+    "where", ["last", "in the middle", "for the last", "for an earlier one", "after"]
+)
+async def test_a_live_record_in_an_answer(where: str) -> None:
+    """The newest record is sent as soon as it is written, and stored too."""
+    records = stored(3000)
+
+    def spoils(frames: list[bytes]) -> list[bytes | float]:
+        *stored, end = frames
+        live = as_sent(records[-1])
+        if len(stored) < 20:
+            return [*frames]
+        return {
+            "last": [*stored, live, end],
+            "in the middle": [*stored[:9], live, *stored[9:], end],
+            # The last one of the answer got lost.
+            "for the last": [*stored[:-1], live, end],
+            "for an earlier one": [*stored[:9], *stored[10:], live, end],
+            "after": [*stored[:-1], end, live],
+        }[where]
+
+    ring = SimulatedRing(records)
+    # Only in every other answer
+    ring.spoils = lambda f: spoils(f) if len(ring.requests) % 2 else [*f]
+    reader = Reader(ring)
+    await reader.finish()
+    assert set(bodies(reader.events)) == set(bodies(records))
+
+
+async def test_live_records_now_and_then() -> None:
+    records = stored(3000)
+    for seed in range(5):
+        chance = random.Random(seed)
+
+        def spoils(
+            frames: list[bytes], chance: random.Random = chance
+        ) -> list[bytes | float]:
+            if chance.random() < 0.2:
+                frames.insert(chance.randrange(len(frames)), as_sent(records[-1]))
+            if chance.random() < 0.1:
+                frames.pop(chance.randrange(len(frames)))
+            return [*frames]
+
+        reader = Reader(SimulatedRing(records, spoils=spoils))
+        await reader.finish()
+        assert set(bodies(reader.events)) == set(bodies(records))
+
+
+async def test_an_answer_that_pauses() -> None:
+    """Its end is not taken for a part of the next one."""
+    ring = SimulatedRing(
+        [(1000 + 50 * i, 0x60, i.to_bytes(2, "big")) for i in range(900)]
+    )
+
+    # The first three answers pause before one of their records.
+    pauses = iter([30, 40, 0])
+
+    def spoils(frames: list[bytes]) -> list[bytes | float]:
+        at = next(pauses, None)
+        return [*frames] if at is None else [*frames[:at], 0.04, *frames[at:]]
+
+    ring.spoils = spoils
+    reader = Reader(ring)
+    await reader.finish()
+    assert set(bodies(reader.events)) == set(bodies(ring.records))
+
+
+async def test_late_answers() -> None:
+    """They belong to the question before the last. Nothing started again."""
+    ring = SimulatedRing(stored(150), spoils=lambda frames: [0.7, *frames])
+    reader = Reader(ring)
+    assert await reader.visit()
+    assert set(bodies(reader.events)) == set(bodies(ring.records))
+
+
+async def test_a_ring_that_does_not_come_to_an_end() -> None:
+    """It writes on and on, and the end of its answers is lost."""
+
+    def spoils(frames: list[bytes]) -> list[bytes | float]:
+        live = as_sent((200_000, 0x60, b"live"))
+        return [*frames[:-1], *[live, 0.001] * 5000]
+
+    ring = SimulatedRing(stored(400), spoils=spoils)
+    reader = Reader(ring)
+    async with asyncio.timeout(5):
+        assert not await reader.visit(seconds=0.5)
+        with pytest.raises(RingError, match="did not answer"):
+            await reader.visit()
+    ring.lock()
+
+
+@pytest.mark.parametrize("where", [0, 100, 1999])
+async def test_a_record_that_never_comes(where: int) -> None:
+    """The ring counts it every time, but does not send it."""
+    ring = SimulatedRing(stored(2000))
+    missing = where.to_bytes(3, "big")
+    ring.spoils = lambda frames: [
+        frame for frame in frames if frame[0] == 0x11 or not frame.endswith(missing)
+    ]
+    reader = Reader(ring)
+    await reader.finish()
+    assert set(bodies(ring.records)) - set(bodies(reader.events)) == {missing}
+
+
+async def test_a_ring_that_counts_one_too_many() -> None:
+    def spoils(frames: list[bytes]) -> list[bytes | float]:
+        *stored, end = frames
+        return [*stored, end[:2] + bytes((len(stored) + 1,)) + end[3:]]
+
+    ring = SimulatedRing(stored(300), spoils=spoils)
+    reader = Reader(ring)
+    await reader.finish()
+    assert set(bodies(ring.records)) == set(bodies(reader.events))
 
 
 async def test_only_listed_frames_can_be_sent() -> None:

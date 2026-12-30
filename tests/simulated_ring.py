@@ -8,8 +8,10 @@ The ring behaves the way the public projects describe a real one:
 - It keeps its records until they are overwritten. Reading them removes none.
 - Records of one moment are numbered on while they are sent, but are found again
   only under their true time.
-- If it has nothing newer than what was asked for, it repeats its last records.
+- If it has nothing newer than what was asked for, a Gen 3 repeats its last
+  records, and others send none.
 - An answer ends with how many records were sent and how many bytes are left.
+- It answers in turn, however late.
 
 Everything it says is made up.
 """
@@ -50,6 +52,12 @@ FIRMWARE_VERSION = (9, 8, 7)
 type Event = tuple[int, int, bytes]
 
 
+def as_sent(record: Event) -> bytes:
+    """Return a record as a ring sends it."""
+    tick, kind, body = record
+    return struct.pack("<BBI", kind, 4 + len(body), tick) + body
+
+
 @dataclass(eq=False)
 class SimulatedRing:
     """A made-up ring. The second half of the fields makes it misbehave."""
@@ -76,8 +84,13 @@ class SimulatedRing:
     busy: int = 0
     # The link breaks after so many records
     breaks_after: int | None = None
-    # The counter of the record with this body arrives damaged
+    # The counter of the record with this body arrives as this one
     damages: bytes | None = None
+    damaged: int = 0xEFFFFFF0
+    # So many records are repeated if there is nothing newer
+    repeats: int = 3
+    # Changes the answers to requests for records. A number is a pause in seconds.
+    spoils: Callable[[list[bytes]], list[bytes | float]] | None = None
 
     # Everything that was ever sent to it
     received: list[bytes] = field(default_factory=list)
@@ -94,7 +107,8 @@ class SimulatedRing:
         self._random = random.Random(7)
         self._challenge = b"made-up-nonce-1"
         self._unlocked = False
-        self._answer: asyncio.Task[None] | None = None
+        self._turn = asyncio.Lock()
+        self._answering: set[asyncio.Task[None]] = set()
         self._sent = 0
 
     @property
@@ -112,27 +126,33 @@ class SimulatedRing:
         self.asked.set()
         if self.hangs:
             await asyncio.sleep(3600)
-        if self._answer:
-            self._answer.cancel()
-        self._answer = asyncio.create_task(self._reply(bytes(frame)))
+        task = asyncio.create_task(self._reply(bytes(frame)))
+        self._answering.add(task)
+        task.add_done_callback(self._answering.discard)
 
     def lock(self) -> None:
         """Forget the last visitor."""
         self._unlocked = False
         self._sent = 0
-        if self._answer:
-            self._answer.cancel()
+        for task in self._answering:
+            task.cancel()
 
     async def _reply(self, frame: bytes) -> None:
-        for i, answer in enumerate(self._answers(frame)):
-            if i % 8 == 0:
-                await asyncio.sleep(0)
-            if self.notify:
-                self.notify(answer)
-            if answer[0] > 0x40 and self.breaks_after is not None:
-                self._sent += 1
-                if self._sent == self.breaks_after and self.client:
-                    self.client.drop()
+        async with self._turn:
+            answers = self._answers(frame)
+            spoilt = self.spoils and frame[0] == 0x10 and self.spoils(answers)
+            for i, answer in enumerate(spoilt or answers):
+                if not isinstance(answer, bytes):
+                    await asyncio.sleep(answer)
+                    continue
+                if i % 8 == 0:
+                    await asyncio.sleep(0)
+                if self.notify:
+                    self.notify(answer)
+                if answer[0] > 0x40 and self.breaks_after is not None:
+                    self._sent += 1
+                    if self._sent == self.breaks_after and self.client:
+                        self.client.drop()
 
     def _answers(self, frame: bytes) -> list[bytes]:
         if frame == FIRMWARE:
@@ -167,13 +187,13 @@ class SimulatedRing:
             if record[0] >= position + (not self.inclusive)
         ]
         send, left = rest[:most], sum(len(body) + 6 for _, _, body in rest[most:])
-        if not rest:
-            send = sorted(self.records, key=lambda record: record[0])[-3:]
+        if not rest and self.repeats:
+            send = sorted(self.records, key=lambda r: r[0])[-self.repeats :]
         frames, number = [], -1
         for tick, kind, body in send:
             number = max(tick, number + 1)
-            shown = 0xEFFFFFF0 if body == self.damages else number
-            frames.append(struct.pack("<BBI", kind, 4 + len(body), shown) + body)
+            shown = self.damaged if body == self.damages else number
+            frames.append(as_sent((shown, kind, body)))
         end = struct.pack("<BBBBIH", 0x11, 8, len(send), 0, left, 0)
         frames = [
             frame

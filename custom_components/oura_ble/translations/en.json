@@ -1,5 +1,6 @@
 {
   "config": {
+    "flow_title": "{name}",
     "step": {
       "key": {
         "title": "The ring's key",
@@ -23,17 +24,17 @@
       },
       "reconfigure": {
         "title": "Pair again or change the key",
-        "description": "Home Assistant pairs with the ring again. Use this after you moved the charger, or replaced the Bluetooth adapter or proxy.",
+        "description": "Home Assistant pairs with the ring again. Use this after you moved the charger, replaced the Bluetooth adapter or proxy, or reset the ring.",
         "data": {
           "auth_key": "New key"
         },
         "data_description": {
-          "auth_key": "Leave this empty to keep the saved key."
+          "auth_key": "Leave this empty to keep the saved key. A ring that was reset has a new one."
         }
       },
       "place_ring": {
         "title": "Get the ring ready",
-        "description": "1. Open the Oura app and let it sync.\n2. Turn Bluetooth off on the phone. On an iPhone do this in Settings, not in Control Center. The ring talks to one device at a time.\n3. Put the ring on its charger, within about 3 feet of the Bluetooth adapter or proxy that will read it.\n\nHome Assistant then looks for the ring and pairs with it. **A ring that is in use with the Oura app may refuse, and the phone may lose its own pairing with it. This has not been tested yet.** [More about pairing]({bluetooth_url})"
+        "description": "1. Open the Oura app and let it sync.\n2. Turn Bluetooth off on the phone. On an iPhone do this in Settings, not in Control Center. The ring talks to one device at a time.\n3. Put the ring on its charger, right next to the Bluetooth adapter or proxy that will read it.\n\nHome Assistant then looks for the ring and pairs with it. **A ring that is in use with the Oura app may refuse, and the phone may lose its own pairing with it. This has not been tested yet.** [More about pairing]({bluetooth_url})"
       },
       "pick_ring": {
         "title": "Which ring is yours?",
@@ -56,19 +57,23 @@
       "ring_reset": "The ring was reset and has no key. Set it up in the Oura app, make a new backup, and read the key again.",
       "other_device": "The ring says that it was set up with another device. Home Assistant cannot read it with this key.",
       "not_heard": "No ring was heard. Put it on its charger, close to a Bluetooth adapter or proxy, and turn Bluetooth off on the phone. Then try again.",
+      "only_known": "The only ring that was heard is already set up. To pair it again or change its key, choose Reconfigure in the menu of the ring. If it is disabled, enable it there. For another ring, put that one on its charger and try again.",
       "not_reached": "The ring was heard, but {scanner} could not talk to it. Leave it on its charger, move it closer, keep Bluetooth off on the phone, and try again.",
       "not_paired": "The ring did not pair with {scanner}. Keep Bluetooth off on the phone and try again. If that does not help, use another adapter or proxy: a ring may refuse one that it already knows. An ESPHome proxy needs ESPHome 2026.11 or newer."
     },
     "create_entry": {
-      "default": "The ring is set up. Leave it on its charger: the first read starts in a moment and can take a while. Sleep values appear after a night has been read."
+      "default": "The ring is set up. Leave it on its charger: the first read starts in a moment and can take a while. Sleep values appear after a night has been read.",
+      "weak_signal": "The ring is set up, but {scanner} hears it at only {signal}. Home Assistant reads it by itself from {weakest} on, the closer to 0 the better. Move its charger right next to {scanner} and leave the ring on it: the first read then starts by itself. Sleep values appear after a night has been read."
     },
     "abort": {
       "already_configured": "This ring is already set up.",
+      "already_configured_updated": "This ring was already set up. It now has this key, and is read through this adapter or proxy.",
       "already_in_progress": "This ring is already being set up.",
       "no_bluetooth": "Home Assistant has no Bluetooth adapter or proxy that can connect to devices. An ESPHome proxy needs `active: true`.",
       "not_a_ring": "This is not an Oura Ring.",
       "reauth_successful": "The new key works.",
       "reconfigure_successful": "The ring is paired again.",
+      "ring_removed": "This ring was removed from Home Assistant.",
       "wrong_ring": "This is a different ring. Add it as a new device instead."
     }
   },
@@ -157,11 +162,11 @@
   "issues": {
     "not_paired": {
       "title": "{name} has to be paired again",
-      "description": "The ring and {scanner} are not paired any more, so Home Assistant has stopped trying to read it.\n\nPut the ring on its charger near {scanner} and turn Bluetooth off on the phone. Then open the integration, and choose Reconfigure from the menu of the ring."
+      "description": "The ring and {scanner} are not paired any more, so Home Assistant has stopped trying to read it.\n\nPut the ring on its charger near {scanner} and turn Bluetooth off on the phone. Then open the integration, and choose Reconfigure from the menu of the ring. If the ring was reset, enter its new key there."
     },
     "not_read": {
       "title": "{name} was not read for 3 days",
-      "description": "A ring keeps its measurements for some days only.\n\nPut it on its charger near {scanner} and turn Bluetooth off on the phone for a few minutes. If it is still not read, open the integration and choose Reconfigure from the menu of the ring to pair it again."
+      "description": "A ring keeps its measurements for some days only.\n\nPut it on its charger near {scanner} and turn Bluetooth off on the phone for a few minutes. If it is still not read, open the integration and choose Reconfigure from the menu of the ring to pair it again. If the ring was reset, enter its new key there."
     }
   }
 }

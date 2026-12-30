@@ -6,17 +6,19 @@ from datetime import tzinfo
 from typing import Any, Self
 
 from .analysis import Clock, Digest, Note, digest
-from .protocol import MOST_RECORDS, TICKS, Kind
+from .protocol import TICKS, Kind
 from .session import Event
 
 DAY = 24 * 3600 * TICKS
 # Long enough to see a night whole, and the stages that follow it
 KEEP = 2 * DAY
-# The few records that say what time it was
-KEEP_CLOCKS = 30 * DAY
-
-_CLOCKS = frozenset({Kind.RESTART, Kind.CLOCK_SET, Kind.CLOCK})
+# The few records that say what time it was, and that a night was longer than a nap
+KEEP_LONG = 30 * DAY
+_KEPT_LONG = frozenset({Kind.RESTART, Kind.CLOCK_SET, Kind.CLOCK, Kind.SLEEP})
 _USED = frozenset(Kind)
+# Seconds. If a ring has nothing new for so long, everything is read again: its
+# counter may have started again, and the records from before still be there.
+QUIET = 24 * 3600
 
 
 @dataclass
@@ -25,10 +27,11 @@ class Memory:
 
     # Where the next visit goes on
     position: int = 0
-    # The latest records, and the tick before which they were dropped
-    records: list[Event] = field(default_factory=list)
+    # The latest records in the order they came, each once
+    records: dict[Event, None] = field(default_factory=dict)
+    # The tick before which they were dropped, here or by the ring
     since: int | None = None
-    # Home Assistant's own notes about the time
+    # Home Assistant's own notes about the time: when a record was the newest
     notes: list[Note] = field(default_factory=list)
     # When the ring may be visited again, at the earliest
     next_visit: float = 0
@@ -57,7 +60,7 @@ class Memory:
         return cls(
             **stored
             | {
-                "records": _unpack(b64decode(stored["records"])),
+                "records": dict.fromkeys(_unpack(b64decode(stored["records"]))),
                 "notes": [tuple(note) for note in stored["notes"]],
                 "heart_rate": stored["heart_rate"] and tuple(stored["heart_rate"]),
                 "night": stored["night"] and tuple(stored["night"]),
@@ -70,59 +73,72 @@ class Memory:
             "records": b64encode(b"".join(map(_pack, self.records))).decode()
         }
 
-    def add(self, events: list[Event], position: int) -> None:
-        """Take new records and the position after them.
-
-        The last records of a visit come again at the start of the next one.
-        """
-        have = set(self.records[-MOST_RECORDS:])
-        self.records += [e for e in events if e[1] in _USED and e not in have]
+    def add(self, events: list[Event], position: int) -> bool:
+        """Take records and the position for the next visit. Tell if any are new."""
+        if self.since is None and events:
+            # The ring has overwritten what came before its oldest record, unless
+            # it began with it.
+            tick, kind, _ = events[0]
+            self.since = 0 if kind == Kind.RESTART else tick
+        before = self.position, len(self.records)
+        self.records |= dict.fromkeys(e for e in events if e[1] in _USED)
         self.position = position
+        return before != (self.position, len(self.records))
+
+    def note(self, newest: list[int], now: float) -> None:
+        """Take note of the newest record of a ring that was read to its end.
+
+        The one before it tells whether its counter is damaged.
+        """
+        before, tick = newest[0], newest[-1]
+        if tick - before > DAY:
+            tick = before
+        if not self.notes or tick > self.notes[-1][0]:
+            self.notes.append((tick, now))
+        elif now - self.notes[-1][1] > QUIET:
+            self.start_over()
 
     def digest(self, now: float, zone: tzinfo) -> Digest:
         """Work out what the records say."""
         clock = Clock(self.records, self.notes, now)
         return digest(self.records, clock, self.since, now, zone)
 
-    def drop_old(self, now: float) -> None:
+    def drop_old(self, newest: int | None, now: float) -> None:
         """Drop the old records, after what they say was written down."""
-        newest = max((tick for tick, _, _ in self.records), default=0)
-        oldest = newest - KEEP
-        clocks = [record for record in self.records if record[1] in _CLOCKS]
-        # A record that has no time yet may still get one.
-        if (
-            oldest > (self.since or 0)
-            and Clock(clocks, self.notes, now).time(oldest) is not None
-        ):
+        if newest is None:
+            return
+        oldest, oldest_long = newest - KEEP, newest - KEEP_LONG
+        few = [record for record in self.records if record[1] in _KEPT_LONG]
+        # What has no certain time yet may still get one.
+        if oldest > (self.since or 0) and Clock(few, self.notes, now).certain(oldest):
             self.since = oldest
-            self.records = [
-                record
+            self.records = {
+                record: None
                 for record in self.records
-                if record[0] >= oldest
-                or (record[1] in _CLOCKS and record[0] >= newest - KEEP_CLOCKS)
-            ]
-            self.notes = [n for n in self.notes if n[0] >= newest - KEEP_CLOCKS]
+                if record[0] >= (oldest_long if record[1] in _KEPT_LONG else oldest)
+            }
+            self.notes = [note for note in self.notes if note[0] >= oldest_long]
 
     def show(self, found: Digest, *, complete: bool) -> None:
         """Take over what is newer than what is shown.
 
         As long as the ring has more, what was found is not the latest.
         """
-        self.newest = max(self.newest or 0, found.newest or 0) or None
         if not complete:
+            self.newest = max(self.newest or 0, found.newest or 0) or None
             return
-        if found.heart_rate and found.heart_rate > (self.heart_rate or (0, 0)):
-            self.heart_rate = found.heart_rate
+        # Even if it seems to be older: then the time of the last one was wrong.
+        self.newest = found.newest or self.newest
+        self.heart_rate = found.heart_rate or self.heart_rate
         if found.nights:
             day = max(found.nights)
-            if self.night is None or day.isoformat() >= self.night[0]:
-                self.night = (day.isoformat(), found.nights[day])
-                self.sent = sorted({*self.sent, *found.nights[day]})
+            self.night = (day.isoformat(), found.nights[day])
+            self.sent = sorted({*self.sent, *found.nights[day]})
 
     def start_over(self) -> None:
         """Forget the ring's records: its counter started again."""
         self.position, self.since = 0, None
-        self.records, self.notes = [], []
+        self.records, self.notes = {}, []
 
 
 def _pack(event: Event) -> bytes:

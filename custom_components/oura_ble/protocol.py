@@ -5,8 +5,9 @@
 # the layouts follow https://github.com/Th0rgal/open_oura (commit ef5d6c3). How
 # the records are read without a gap (session.py) and how they get their time
 # (analysis.py) follows
-# https://github.com/skontzias1/oura-ring-local-home-assistant (commit c90b02c).
-# All three are under the MIT license:
+# https://github.com/skontzias1/oura-ring-local-home-assistant (commit c90b02c)
+# and https://github.com/danmazzella/open_health (commit 8f616ec).
+# All four are under the MIT license:
 #
 # Copyright (c) 2026 Sawyer Billings
 # Copyright (c) 2026 Thomas Marchand

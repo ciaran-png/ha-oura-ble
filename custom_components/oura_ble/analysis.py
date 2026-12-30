@@ -6,7 +6,7 @@ is found follows oura-ring-local-home-assistant; its notice is in protocol.py.
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from datetime import date, datetime, tzinfo
 from statistics import fmean, median
 from typing import NamedTuple
@@ -18,8 +18,12 @@ from .session import Event
 HOUR = 3600
 # The start of 2025. A ring that says less never had its clock set.
 EARLIEST = 1_735_689_600
+# Two of Home Assistant's own notes about the time that agree so well are right.
+AGREED = HOUR / 2
 # A shorter sleep is a nap.
 NIGHT = 3 * HOUR
+# A ring may end a sleep when its wearer wakes up for a moment, and begin another.
+AWAKE_WITHIN = HOUR
 # A ring may take a rest on its charger for sleep, but it has no pulse there.
 WORN_MINUTES = 30
 # A minute has a heart rate if at least this many beats, and this share of
@@ -28,11 +32,11 @@ BEATS = 4
 AGREEING = 0.6
 # Fewer seconds than this say nothing about an hour or a night.
 OXYGEN_SECONDS = 60
-# The ring sorts a sleep into half minutes of a stage after it has ended. It
-# sends them in pages of 26 minutes, so they do not cover it to the minute.
+# The ring sorts a sleep into half minutes of a stage after it has ended. A Gen 3
+# is known to send whole pages of 26 minutes, so they may be off by nearly one.
 STAGE = 30
 STAGES_WITHIN = 24 * HOUR
-STAGES_OFF_BY = HOUR / 2
+STAGES_OFF_BY = 52 * STAGE
 
 # What is averaged by the hour
 HOURLY = (
@@ -60,10 +64,14 @@ class Digest(NamedTuple):
     heart_rate: tuple[float, float] | None
     # When the newest measurement was taken
     newest: float | None
-    # Measurement, start of the hour, values
+    # Measurement, start of the hour, values. Without those whose time is a guess
     hours: dict[str, dict[int, list[float]]]
     # By the date of waking up
     nights: dict[date, dict[str, float]]
+    # The nights whose time is a guess
+    guessed: set[date]
+    # The newest record that has a time
+    tick: int | None
 
 
 class Clock:
@@ -75,7 +83,8 @@ class Clock:
 
     Where the ring has no note, Home Assistant's own have to do: the newest
     record of a visit, and when it was read. They are late by the age of that
-    record, which is short for a ring that has just been put on its charger.
+    record, so the earliest one is the best. That is short for a ring that has
+    just been put on its charger, but a single note may be hours late.
     """
 
     def __init__(
@@ -91,7 +100,14 @@ class Clock:
             and (time := protocol.read_clock(body)) is not None
             and EARLIEST <= time <= now + 300
         )
-        self._notes = self._by_stretch(notes) | self._by_stretch(read)
+        self._notes = self._by_stretch(read)
+        self._certain = set(self._notes)
+        for stretch, own in self._by_stretch(notes).items():
+            if stretch not in self._notes:
+                began = sorted(time - tick / TICKS for tick, time in own)
+                self._notes[stretch] = [(0, began[0])]
+                if len(began) > 1 and began[1] - began[0] < AGREED:
+                    self._certain.add(stretch)
 
     def _stretch(self, tick: int) -> int:
         return bisect_right(self._restarts, tick)
@@ -109,6 +125,10 @@ class Clock:
         i = bisect_left(notes, (tick, 0))
         near, time = min(notes[max(i - 1, 0) : i + 1], key=lambda n: abs(n[0] - tick))
         return time + (tick - near) / TICKS
+
+    def certain(self, tick: int) -> bool:
+        """Tell whether the time of a tick is more than a guess."""
+        return self._stretch(tick) in self._certain
 
 
 class _Measurements:
@@ -197,8 +217,7 @@ class _Measurements:
                 if 0 <= written - end < STAGES_WITHIN
                 and abs(len(stages) * STAGE - (end - start)) < STAGES_OFF_BY
             ]
-            no_gap = numbers[-1] - numbers[0] == len(numbers) - 1
-            if fitting and no_gap:
+            if fitting and numbers == list(range(len(numbers))):
                 out[max(fitting, key=lambda sleep: sleep[1])] = stages
         return out
 
@@ -235,19 +254,72 @@ class _Measurements:
         return out
 
 
+def _length(sleep: Sleep) -> float:
+    return sleep[1] - sleep[0]
+
+
+def _apart(sleeps: Iterable[Sleep]) -> list[Sleep]:
+    """Return the sleeps in order. Of two that overlap, only the longer one."""
+    out: list[Sleep] = []
+    for sleep in sorted(sleeps):
+        if out and sleep[0] < out[-1][1]:
+            out[-1] = max(out[-1], sleep, key=_length)
+        else:
+            out.append(sleep)
+    return out
+
+
+def _joined(sleeps: Iterable[Sleep]) -> list[list[Sleep]]:
+    """Return the parts of every sleep."""
+    out: list[list[Sleep]] = []
+    for sleep in sleeps:
+        if out and sleep[0] - out[-1][-1][1] < AWAKE_WITHIN:
+            out[-1].append(sleep)
+        else:
+            out.append([sleep])
+    return out
+
+
+def _stages(
+    parts: Collection[Sleep], known: dict[Sleep, list[Stage]]
+) -> list[Stage] | None:
+    """Return the stages of a sleep: of the whole, or of all its parts."""
+    out: list[Stage] = []
+    end = None
+    for part in parts:
+        if part not in known:
+            return None
+        if end:
+            out += [Stage.AWAKE] * round((part[0] - end) / STAGE)
+        out += known[part]
+        end = part[1]
+    return out
+
+
 def digest(
     records: Iterable[Event], clock: Clock, since: int | None, now: float, zone: tzinfo
 ) -> Digest:
     """Work out what the sensors and the statistics show.
 
-    ``since`` is the tick before which records were dropped. An hour or a night
-    that began earlier is left out: it was complete the last time.
+    ``since`` is the tick before which records were dropped, here or by the ring.
+    An hour or a night that began earlier is left out: it is not complete.
     """
     whole = (clock.time(since) if since else None) or 0
     found = _Measurements()
+    times: list[tuple[float, int]] = []
+    guesses: list[float] = []
     for tick, kind, body in sorted(records):
         if (at := clock.time(tick)) is not None and at <= now:
             found.add(at, kind, body)
+            times.append((at, tick))
+            if not clock.certain(tick):
+                guesses.append(at)
+    guesses.sort()
+
+    def guessed(start: float, end: float) -> bool:
+        i = bisect_left(guesses, start)
+        return i < len(guesses) and guesses[i] <= end
+
     rates = found.series["heart_rate"] = found.heart_rate()
 
     hours: dict[str, dict[int, list[float]]] = {}
@@ -259,25 +331,36 @@ def digest(
         hours[key] = {
             hour: values
             for hour, values in sorted(by_hour.items())
-            if hour >= whole and len(values) >= least
+            if hour >= whole and len(values) >= least and not guessed(hour, hour + HOUR)
         }
 
-    sleeps = [
+    sleeps = _apart(
         (start, end)
         for first, last in found.sleeps.items()
         if (start := clock.time(first)) is not None
         and (end := clock.time(last)) is not None
-    ]
+    )
+    # Whether it was worn cannot be told of a sleep that is not complete any more.
+    joined = {
+        (parts[0][0], parts[-1][1]): parts
+        for parts in _joined(
+            sleep
+            for sleep in sleeps
+            if sleep[0] < whole or found.within("heart_rate", *sleep)
+        )
+    }
     # The longest sleep of a day is its night.
     nights: dict[date, Sleep] = {}
-    for start, end in sorted(sleeps, key=lambda sleep: sleep[1] - sleep[0]):
-        if (
-            start >= whole
-            and end - start >= NIGHT
+    for start, end in sorted(joined, key=_length):
+        day = datetime.fromtimestamp(end, zone).date()
+        if start < whole:
+            nights.pop(day, None)
+        elif (
+            end - start >= NIGHT
             and len(found.within("heart_rate", start, end)) >= WORN_MINUTES
         ):
-            nights[datetime.fromtimestamp(end, zone).date()] = (start, end)
-    stages = found.stages(sleeps)
+            nights[day] = (start, end)
+    stages = found.stages({*sleeps, *joined})
 
     return Digest(
         heart_rate=(
@@ -289,9 +372,13 @@ def digest(
         newest=max((t for s in found.series.values() for t, _ in s), default=None),
         hours=hours,
         nights={
-            day: found.night(*sleep, stages.get(sleep))
+            day: found.night(
+                *sleep, stages.get(sleep) or _stages(joined[sleep], stages)
+            )
             for day, sleep in sorted(nights.items())
         },
+        guessed={day for day, sleep in nights.items() if guessed(*sleep)},
+        tick=max(times)[1] if times else None,
     )
 
 

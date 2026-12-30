@@ -35,6 +35,9 @@ UNITS = {
     "awake_in_bed": UnitOfTime.HOURS,
 }
 
+# dBm. A weaker signal is not worth a try.
+WEAKEST = -85
+
 PROJECT_URL = "https://github.com/ciaran-png/ha-oura-ble"
 KEY_URL = f"{PROJECT_URL}/blob/main/docs/key.md"
 BLUETOOTH_URL = f"{PROJECT_URL}/blob/main/docs/bluetooth.md"

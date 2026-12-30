@@ -25,7 +25,7 @@ from homeassistant.util import dt as dt_util
 
 from .helpers import Clock, MockConfigEntry, async_fire_time_changed, paired_entry
 from .invented import DAY, HOUR, MINUTE, Diary
-from .simulated_ring import SimulatedAdapter, SimulatedClient, SimulatedRing
+from .simulated_ring import KEY, RING, SimulatedAdapter, SimulatedClient, SimulatedRing
 
 type SetUp = Callable[[SimulatedRing], Awaitable[MockConfigEntry]]
 
@@ -170,15 +170,19 @@ async def test_only_on_its_charger_and_near(
     adapter: SimulatedAdapter,
     ring: SimulatedRing,
     set_up: SetUp,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level("DEBUG", "custom_components.oura_ble")
     await set_up(ring)
     ring.on_charger = False
     await hear(hass, adapter, ring)
     assert state(hass, "on_charger") == "off"
     ring.on_charger = True
-    await hear(hass, adapter, ring, rssi=-86)
+    for _ in range(3):
+        await hear(hass, adapter, ring, rssi=-86)
     assert state(hass, "on_charger") == "on"
     assert visits(ring) == 0
+    assert caplog.text.count("heard at -86 dBm, too weak to be read") == 1
     await hear(hass, adapter, ring, rssi=-85)
     assert visits(ring) == 1
 
@@ -198,18 +202,45 @@ async def test_a_ring_that_falls_silent(
     adapter: SimulatedAdapter,
     ring: SimulatedRing,
     set_up: SetUp,
+    clock: Clock,
 ) -> None:
-    await set_up(ring)
+    """Under one address first, and then under the other one too."""
+    entry = await set_up(ring)
     await hear(hass, adapter, ring)
     assert state(hass, "on_charger") == "on"
-    later = adapter._monotonic() + HOUR
-    with (
-        patch("habluetooth.base_scanner.monotonic_time_coarse", return_value=later),
-        patch("habluetooth.manager.monotonic_time_coarse", return_value=later),
-    ):
-        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=1))
-        await hass.async_block_till_done()
-    assert state(hass, "on_charger") == "unknown"
+    ring.paired[adapter.source] = entry.data["addresses"][1]
+    for hour, expected in ((1, "on"), (2, "unknown")):
+        clock.forward(HOUR)
+        if hour == 1:
+            await hear(hass, adapter, ring)
+        later = clock.monotonic()
+        with (
+            patch("habluetooth.base_scanner.monotonic_time_coarse", return_value=later),
+            patch("habluetooth.manager.monotonic_time_coarse", return_value=later),
+        ):
+            async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=hour))
+            await hass.async_block_till_done()
+        assert state(hass, "on_charger") == expected
+
+
+async def test_an_adapter_that_hears_half_of_it(
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    set_up: SetUp,
+    clock: Clock,
+) -> None:
+    """What the ring says about its charger comes in one of two packets."""
+    await set_up(ring)
+    await hear(hass, adapter, ring)
+    with closing(
+        SimulatedAdapter(
+            hass, "02:00:00:00:00:02", "Kitchen proxy", monotonic=clock.monotonic
+        )
+    ) as other:
+        other.hear_device(ring.address, None, rssi=-30)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert state(hass, "on_charger") == "on"
 
 
 async def test_other_addresses_and_other_devices_get_nothing(
@@ -356,6 +387,14 @@ async def test_an_adapter_of_the_machine(
         ("[org.bluez.Error.Failed] le-connection-abort-by-local", False),
         ("Timeout waiting for connect response", False),
         ("", False),
+        # The Bluetooth service of the system has ended.
+        (BrokenPipeError(32, "Broken pipe"), False),
+        (EOFError(), False),
+        (AttributeError("'NoneType' object has no attribute 'call'"), False),
+        # An old proxy
+        (NotImplementedError("pairing"), True),
+        # Nobody has seen this one.
+        (KeyError("4A:00:00:00:00:01"), False),
     ],
 )
 async def test_what_an_error_means(
@@ -363,12 +402,14 @@ async def test_what_an_error_means(
     adapter: SimulatedAdapter,
     ring: SimulatedRing,
     set_up: SetUp,
-    error: str,
+    error: str | Exception,
     unpaired: bool,
     step: str,
 ) -> None:
     entry = await set_up(ring)
-    with patch.object(SimulatedClient, step, side_effect=BleakError(error)):
+    if isinstance(error, str):
+        error = BleakError(error)
+    with patch.object(SimulatedClient, step, side_effect=error):
         await hear(hass, adapter, ring)
     found = entry.runtime_data
     assert found.data.unpaired == unpaired
@@ -377,15 +418,17 @@ async def test_what_an_error_means(
     assert ring.client is None
 
 
+@pytest.mark.parametrize("error", [TimeoutError, EOFError, KeyError])
 async def test_longer_and_longer_pauses_after_failures(
     hass: HomeAssistant,
     adapter: SimulatedAdapter,
     ring: SimulatedRing,
     set_up: SetUp,
     clock: Clock,
+    error: type[Exception],
 ) -> None:
     entry = await set_up(ring)
-    with patch.object(SimulatedClient, "connect", side_effect=TimeoutError):
+    with patch.object(SimulatedClient, "connect", side_effect=error):
         for minutes in (15, 30, 60, 120, 240, 240):
             before = entry.runtime_data.visits
             await hear(hass, adapter, ring)
@@ -396,7 +439,7 @@ async def test_longer_and_longer_pauses_after_failures(
     await hear(hass, adapter, ring)
     assert visits(ring) == 1
     # One good visit, and everything is as before.
-    with patch.object(SimulatedClient, "connect", side_effect=TimeoutError):
+    with patch.object(SimulatedClient, "connect", side_effect=error):
         clock.forward(HOUR)
         await hear(hass, adapter, ring)
         clock.forward(15 * MINUTE)
@@ -536,6 +579,17 @@ async def test_a_key_that_was_refused_by_mistake(
         clock.forward(HOUR)
     assert visits(ring) == 6
     assert not reauths(hass)
+    # Twice in a row. Then the owner reads the ring by hand.
+    ring.verdict = 3
+    for _ in range(2):
+        await hear(hass, adapter, ring)
+        clock.forward(HOUR)
+    assert reauths(hass)
+    ring.verdict = None
+    adapter.hear(ring)
+    await press(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not reauths(hass)
 
 
 async def test_a_ring_that_was_reset(
@@ -646,6 +700,30 @@ async def test_unloading_ends_a_visit(
     assert visits(ring) == 2
 
 
+async def test_unloading_while_the_link_ends(
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    set_up: SetUp,
+) -> None:
+    """It has to end all the same: a ring has only one."""
+    entry = await set_up(ring)
+    leaving, disconnect = asyncio.Event(), SimulatedClient.disconnect
+
+    async def slowly(client: SimulatedClient) -> None:
+        leaving.set()
+        await asyncio.sleep(0.01)
+        await disconnect(client)
+
+    with patch.object(SimulatedClient, "disconnect", slowly):
+        adapter.hear(ring)
+        async with asyncio.timeout(5):
+            await leaving.wait()
+            assert ring.client
+            assert await hass.config_entries.async_unload(entry.entry_id)
+    assert ring.client is None
+
+
 async def test_a_restart(
     hass: HomeAssistant,
     adapter: SimulatedAdapter,
@@ -721,15 +799,18 @@ async def test_a_ring_that_is_not_read_for_days(
     assert not issue_registry.async_get_issue(DOMAIN, issue_id)
 
 
+@pytest.mark.parametrize("repeats", [0, 3])
 async def test_a_counter_that_started_again(
     hass: HomeAssistant,
     adapter: SimulatedAdapter,
     ring: SimulatedRing,
     set_up: SetUp,
     clock: Clock,
+    repeats: int,
 ) -> None:
     """The ring was reset with the same key. What is shown stays."""
     ring.records = last_night(clock).records
+    ring.repeats = repeats
     await set_up(ring)
     await hear(hass, adapter, ring)
     again = Diary(clock.time())
@@ -745,6 +826,31 @@ async def test_a_counter_that_started_again(
     assert float(state(hass, "time_in_bed") or 0) == 8
 
 
+async def test_a_counter_that_started_again_behind_the_old_records(
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    set_up: SetUp,
+    clock: Clock,
+) -> None:
+    """The battery was empty. The ring has nothing newer, as far as it says."""
+    ring.records = last_night(clock).records
+    await set_up(ring)
+    await hear(hass, adapter, ring)
+    again = Diary(clock.time())
+    again.restart(clock.time())
+    again.clock(clock.time() + 10)
+    ring.records += again.records
+    for hour in range(1, 27):
+        again.beats(clock.time() + 30 * MINUTE, 90 + hour)
+        ring.records.append(again.records[-1])
+        clock.forward(HOUR)
+        await hear(hass, adapter, ring)
+        # After a day it is read again from the start.
+        assert state(hass, "heart_rate") == ("72" if hour < 26 else "116")
+    assert float(state(hass, "time_in_bed") or 0) == 8
+
+
 async def test_a_ring_that_never_met_the_app(
     hass: HomeAssistant,
     adapter: SimulatedAdapter,
@@ -755,6 +861,7 @@ async def test_a_ring_that_never_met_the_app(
     """It does not know what time it is, but Home Assistant does."""
     diary = last_night(clock)
     diary.records.pop(0)
+    diary.restart(clock.time() - 12 * HOUR)
     diary.beats(clock.time() - 5, 66)
     ring.records = diary.records
     await set_up(ring)
@@ -787,13 +894,15 @@ async def test_reading_at_once(
         await press(hass)
     assert err.value.translation_key == "ring_not_heard"
     adapter.hear(ring)
-    with (
-        patch.object(SimulatedClient, "connect", side_effect=TimeoutError),
-        pytest.raises(HomeAssistantError) as err,
-    ):
-        await press(hass)
-    assert err.value.translation_key == "read_failed"
-    assert err.value.translation_placeholders == {"scanner": "Bedroom proxy"}
+    for error in (TimeoutError, BrokenPipeError, KeyError):
+        with (
+            patch.object(SimulatedClient, "connect", side_effect=error),
+            pytest.raises(HomeAssistantError) as err,
+        ):
+            await press(hass)
+        assert err.value.translation_key == "read_failed"
+        assert err.value.translation_placeholders == {"scanner": "Bedroom proxy"}
+        await hass.async_block_till_done(wait_background_tasks=True)
     ring.verdict = 1
     with pytest.raises(HomeAssistantError) as err:
         await press(hass)
@@ -879,21 +988,67 @@ async def test_an_adapter_that_was_unplugged(
     assert err.value.translation_placeholders == {"scanner": "its Bluetooth adapter"}
 
 
-@pytest.mark.parametrize("trouble", [BleakError("late"), never])
+@pytest.mark.parametrize("trouble", [BleakError("late"), EOFError(), KeyError, never])
 async def test_a_link_that_does_not_end(
     hass: HomeAssistant,
     adapter: SimulatedAdapter,
     ring: SimulatedRing,
     set_up: SetUp,
+    clock: Clock,
     trouble: Any,
 ) -> None:
     """Trouble at the end does not take away what was read."""
-    entry = await set_up(ring)
+    ring.records = last_night(clock).records
+    await set_up(ring)
     with (
         patch.object(SimulatedClient, "disconnect", side_effect=trouble),
         patch("custom_components.oura_ble.link.DISCONNECT_LIMIT", 0.05),
     ):
         async with asyncio.timeout(5):
             await hear(hass, adapter, ring)
-    assert entry.runtime_data.error is None
     assert state(hass, "battery") == "73"
+    assert state(hass, "heart_rate") == "72"
+    assert state(hass, "last_read") != "unknown"
+
+
+async def test_the_debug_log(
+    hass: HomeAssistant,
+    adapter: SimulatedAdapter,
+    ring: SimulatedRing,
+    set_up: SetUp,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """It says how a visit went, and nothing about the ring or its owner."""
+    caplog.set_level("DEBUG", "custom_components.oura_ble")
+    ring.records = last_night(clock).records
+    ring.breaks_after = 300
+    await set_up(ring)
+    await hear(hass, adapter, ring)
+    ring.breaks_after = None
+    clock.forward(HOUR)
+    await hear(hass, adapter, ring)
+    clock.forward(HOUR)
+    ring.verdict = 3
+    await hear(hass, adapter, ring)
+    log = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name.startswith("custom_components.oura_ble")
+    ]
+    asked = [line for line in log if line.startswith("Asked for")]
+    assert asked[0].startswith("Asked for 64 records: 64 came, the ring says 64 and")
+    connected = [
+        "Connecting through BaseHaRemoteScanner at -50 dBm, asking to pair",
+        "The ring accepted the key",
+    ]
+    assert [line for line in log if line not in asked and "Manually" not in line] == [
+        *connected,
+        "Visit 1 is over: the link ended. The next one is due in 1 min",
+        *connected,
+        "Visit 2 is over: all was read. The next one is due in 60 min",
+        connected[0],
+        "Visit 3 is over: the ring refused the key (3). The next one is due in 15 min",
+    ]
+    for private in (KEY.hex(), RING.hex(), ring.address):
+        assert private not in "".join(log)

@@ -6,9 +6,10 @@ before the ring has accepted the key.
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import nullcontext
 from hashlib import sha256
+from itertools import count
 import logging
 import time
 from typing import Any
@@ -30,6 +31,8 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
 )
 from homeassistant.const import CONF_ADDRESS
+from homeassistant.core import callback
+from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -50,7 +53,9 @@ from .const import (
     DOMAIN,
     KEY_URL,
     NAME,
+    WEAKEST,
 )
+from .coordinator import storage
 from .link import NotPairedError, adapter_name, async_devices, async_visit, beacon
 from .protocol import (
     CASE_SERVICE_UUID,
@@ -75,14 +80,22 @@ _REFUSED = {
     KeyRefusedError.RESET: "ring_reset",
     KeyRefusedError.OTHER_DEVICE: "other_device",
 }
+# The form in which something can be done about an error. Any other ends the flow.
+_FORMS = dict.fromkeys(_REFUSED.values(), "key") | dict.fromkeys(
+    ("not_heard", "only_known", "not_paired", "not_reached"), "place_ring"
+)
+# What is said at the end if the ring was set up before
+_UPDATED = {
+    SOURCE_REAUTH: "reauth_successful",
+    SOURCE_RECONFIGURE: "reconfigure_successful",
+}
 
 
 def _is_ring(info: BluetoothServiceInfoBleak) -> bool:
     if CASE_SERVICE_UUID in info.service_uuids:
         return False
-    if COMPANY_ID in info.manufacturer_data:
-        return _said(info) is not None
-    return SERVICE_UUID in info.service_uuids
+    # How a Gen 3 writes its company data is not known.
+    return SERVICE_UUID in info.service_uuids or _said(info) is not None
 
 
 def _said(info: BluetoothServiceInfoBleak) -> Beacon | None:
@@ -133,6 +146,10 @@ class OuraConfigFlow(ConfigFlow, domain=DOMAIN):
             self.hass.config_entries.flow.async_abort(flow["flow_id"])
         await self.async_set_unique_id(unique_id)
         self._abort_if_unique_id_configured()
+        # There may be cards of other rings next to this one.
+        if devices := async_devices(self.hass, discovery_info.address):
+            where = _where(max(devices, key=_rssi))
+            self.context["title_placeholders"] = {"name": f"{NAME}, {where}"}
         return await self.async_step_key()
 
     async def async_step_user(
@@ -160,7 +177,9 @@ class OuraConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Begin to pair again, with the key that is saved or with a new one."""
         if user_input is not None and not user_input.get(CONF_KEY):
-            self._key = bytes.fromhex(self._get_reconfigure_entry().data[CONF_KEY])
+            entry = self._entry()
+            assert entry
+            self._key = bytes.fromhex(entry.data[CONF_KEY])
             return await self.async_step_place_ring()
         return await self._async_ask_for_key("reconfigure", user_input, pb.Optional)
 
@@ -221,19 +240,12 @@ class OuraConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Listen for a while: a ring just put on its charger takes a moment."""
-        if self._task is None:
-            self._task = self.hass.async_create_task(asyncio.sleep(SEARCH))
-        if not self._task.done():
-            return self.async_show_progress(
-                step_id="searching",
-                progress_action="searching",
-                progress_task=self._task,
-            )
-        self._task = None
-        if self._rings(SEARCH):
-            return self.async_show_progress_done(next_step_id="pick_ring")
-        self._error = "not_heard"
-        return self.async_show_progress_done(next_step_id="place_ring")
+        return self._async_work("searching", self._async_search, "pick_ring")
+
+    async def _async_search(self) -> None:
+        await asyncio.sleep(SEARCH)
+        if not self._rings(SEARCH):
+            self._error = "only_known" if self._heard(SEARCH) else "not_heard"
 
     async def async_step_pick_ring(
         self, user_input: dict[str, Any] | None = None
@@ -269,21 +281,32 @@ class OuraConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Pair with the ring, and try the key."""
+        return self._async_work("checking_key", self._async_check, "finish")
+
+    @callback
+    def _async_work(
+        self,
+        step_id: str,
+        work: Callable[[], Coroutine[Any, Any, None]],
+        next_step_id: str,
+    ) -> ConfigFlowResult:
+        """Show that something is going on, and then go on with what came of it."""
         if self._task is None:
-            self._task = self.hass.async_create_task(self._async_check())
+            self._task = self.hass.async_create_task(work())
         if not self._task.done():
             return self.async_show_progress(
-                step_id="checking_key",
-                progress_action="checking_key",
-                progress_task=self._task,
+                step_id=step_id, progress_action=step_id, progress_task=self._task
             )
-        task, self._task = self._task, None
-        task.result()
-        if self._error in _REFUSED.values():
-            return self.async_show_progress_done(next_step_id="key")
-        if self._error in ("not_paired", "not_reached"):
-            return self.async_show_progress_done(next_step_id="place_ring")
-        return self.async_show_progress_done(next_step_id="finish")
+        err, self._task = self._task.exception(), None
+        if isinstance(err, AbortFlow):
+            self._error = err.reason
+        elif err:
+            # The owner can try again, and the log says what it was.
+            _LOGGER.error("Unexpected error while %s", step_id, exc_info=err)
+            self._error = "not_reached"
+        return self.async_show_progress_done(
+            next_step_id=_FORMS.get(self._error or "", next_step_id)
+        )
 
     async def _async_check(self) -> None:
         """Pair with the ring that was picked. Only that one is asked."""
@@ -335,33 +358,56 @@ class OuraConfigFlow(ConfigFlow, domain=DOMAIN):
         """Save what the ring has accepted."""
         if self._error:
             return self.async_abort(reason=self._error)
-        ring = bytes.fromhex(self._found[CONF_RING])
-        await self.async_set_unique_id(
-            sha256(ring).hexdigest()[:16], raise_on_progress=False
-        )
-        if entry := self._entry():
-            if entry.state is ConfigEntryState.LOADED:
-                entry.runtime_data.async_set_up_again(
-                    new_key=entry.data[CONF_KEY] != self._found[CONF_KEY]
-                )
-            return self.async_update_reload_and_abort(entry, data=self._found)
-        self._abort_if_unique_id_configured()
         # The card of a ring that was added by hand is of no use any more.
         for flow in self._async_in_progress(
             match_context={"unique_id": _card_id(self._found[CONF_TAG])}
         ):
             self.hass.config_entries.flow.async_abort(flow["flow_id"])
-        return self.async_create_entry(title=NAME, data=self._found)
+        ring = bytes.fromhex(self._found[CONF_RING])
+        known = await self.async_set_unique_id(
+            sha256(ring).hexdigest()[:16], raise_on_progress=False
+        )
+        if entry := self._entry() or known:
+            if entry.state is ConfigEntryState.LOADED:
+                entry.runtime_data.async_set_up_again(
+                    new_key=entry.data[CONF_KEY] != self._found[CONF_KEY]
+                )
+            else:
+                # It is disabled. What it remembers may not be true any more.
+                await storage(self.hass, entry).async_remove()
+            return self.async_update_reload_and_abort(
+                entry,
+                data=self._found,
+                reason=_UPDATED.get(self.source, "already_configured_updated"),
+            )
+        # The graphs of two rings go by these names.
+        taken = {entry.title for entry in self._async_current_entries()}
+        names = (f"{NAME} {number}" if number > 1 else NAME for number in count(1))
+        weak = self._device is not None and _rssi(self._device) < WEAKEST
+        return self.async_create_entry(
+            title=next(name for name in names if name not in taken),
+            data=self._found,
+            description="weak_signal" if weak else None,
+            description_placeholders=self._placeholders(),
+        )
 
     def _entry(self) -> ConfigEntry | None:
         """Return the ring that is set up again. None: it is a new one."""
-        if self.source == SOURCE_REAUTH:
-            return self._get_reauth_entry()
-        if self.source == SOURCE_RECONFIGURE:
-            return self._get_reconfigure_entry()
-        return None
+        if self.source not in (SOURCE_REAUTH, SOURCE_RECONFIGURE):
+            return None
+        if entry := self.hass.config_entries.async_get_entry(self.context["entry_id"]):
+            return entry
+        raise AbortFlow("ring_removed")
 
-    def _rings(self, heard: float) -> dict[str, BluetoothScannerDevice]:
+    def _heard(self, seconds: float) -> list[BluetoothServiceInfoBleak]:
+        """Return the rings that were heard lately."""
+        return [
+            info
+            for info in bluetooth.async_discovered_service_info(self.hass)
+            if _is_ring(info) and time.monotonic() - info.time < seconds
+        ]
+
+    def _rings(self, seconds: float) -> dict[str, BluetoothScannerDevice]:
         """Return the rings around, nearest first, with the adapter to use for each.
 
         A ring changes its address now and then, so one that was not heard for
@@ -377,10 +423,8 @@ class OuraConfigFlow(ConfigFlow, domain=DOMAIN):
         }
         found = [
             max(devices, key=_rssi)
-            for info in bluetooth.async_discovered_service_info(self.hass)
-            if _is_ring(info)
-            and info.address not in others
-            and time.monotonic() - info.time < heard
+            for info in self._heard(seconds)
+            if info.address not in others
             and (devices := async_devices(self.hass, info.address, known))
         ]
         return {
@@ -393,6 +437,8 @@ class OuraConfigFlow(ConfigFlow, domain=DOMAIN):
         return {
             "name": entry.title if entry else NAME,
             "scanner": adapter_name(self._device.scanner) if self._device else "",
+            "signal": f"{_rssi(self._device)} dBm" if self._device else "",
+            "weakest": f"{WEAKEST} dBm",
             "key_url": KEY_URL,
             "bluetooth_url": BLUETOOTH_URL,
         }
@@ -406,7 +452,10 @@ def _rssi(device: BluetoothScannerDevice) -> int:
     return device.advertisement.rssi
 
 
+def _where(device: BluetoothScannerDevice) -> str:
+    return f"{_rssi(device)} dBm, heard by {adapter_name(device.scanner)}"
+
+
 def _label(device: BluetoothScannerDevice) -> str:
     said = beacon(device)
-    where = "On its charger, " if said and said.on_charger else ""
-    return f"{where}{_rssi(device)} dBm, heard by {adapter_name(device.scanner)}"
+    return ("On its charger, " if said and said.on_charger else "") + _where(device)

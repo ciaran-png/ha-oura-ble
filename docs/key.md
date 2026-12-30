@@ -49,6 +49,7 @@ changes nothing in it, and sends nothing anywhere. The password is not kept.
 | This computer does not let the terminal read the backups | On a Mac, open **System Settings > Privacy & Security > Full Disk Access**, turn on the terminal, and start it again. Turn it off again when you are done |
 | This password does not open the backup | It is the password of the backup, not the code of the phone |
 | There is no ring key in this backup | Use a backup of the iPhone that the ring is set up with |
+| No key was found, but a backup was skipped | It is encrypted, and no password was entered. Start again and enter the password of the backup |
 
 ## 3. Give the key to Home Assistant
 
@@ -58,8 +59,8 @@ Backups** in the window where you made it.
 
 The ring gets a new key when it is reset or set up as a new ring. Make a new
 backup and run the key finder again. Home Assistant asks for the new key, or says
-that the ring has to be paired again: then choose **Reconfigure** and enter it
-there.
+that the ring has to be paired again: then choose **Reconfigure** in the menu of
+the ring and enter it there.
 
 ## Android
 

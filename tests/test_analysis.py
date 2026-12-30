@@ -60,6 +60,24 @@ def test_the_counter_stands_still_while_the_ring_is_off(diary: Diary) -> None:
     assert Clock(diary.records, noted, NOW).time(before) == BED
 
 
+def test_the_earliest_of_our_own_notes_is_the_best() -> None:
+    """Each is late by the time that the ring had been on its charger."""
+    diary = Diary(BED - DAY)
+    late = [(BED, 8 * HOUR), (UP, 4 * HOUR), (UP + DAY, 60), (UP + 2 * DAY, 600)]
+    notes = [(diary.tick(at), at + more) for at, more in late]
+    for number, offset, certain in (
+        (1, 8 * HOUR, False),
+        (2, 4 * HOUR, False),
+        (3, 60, False),
+        # Two that agree
+        (4, 60, True),
+    ):
+        clock = Clock([], notes[:number], NOW)
+        for at in (BED - HOUR, UP + 3 * DAY):
+            assert clock.time(diary.tick(at)) == pytest.approx(at + offset, abs=0.2)
+            assert clock.certain(diary.tick(at)) is certain
+
+
 def test_the_rings_own_note_is_better_than_ours(diary: Diary) -> None:
     noted = [(diary.tick(BED), BED + 900)]
     assert Clock(diary.records, noted, NOW).time(diary.tick(BED)) == BED
@@ -81,7 +99,26 @@ def test_records_without_a_time_are_left_out() -> None:
     diary = Diary(BED - DAY)
     diary.night(BED, UP)
     found = read(diary)
-    assert found == Digest(None, None, {key: {} for key in found.hours}, {})
+    nothing = {key: {} for key in found.hours}
+    assert found == Digest(None, None, nothing, {}, set(), None)
+
+
+def test_what_has_a_guessed_time_can_be_told(diary: Diary) -> None:
+    """The ring was off in between, and does not know the time since then."""
+    diary.night(BED, UP)
+    diary.restart(UP + 10.5 * HOUR)
+    diary.night(BED + DAY, UP + DAY)
+    now = UP + DAY + HOUR
+    notes = [(diary.tick(UP + DAY + 660), UP + DAY + 900)]
+    found = digest(diary.records, Clock(diary.records, notes, now), None, now, UTC)
+    assert sorted(found.nights) == [WOKE_UP, WOKE_UP + timedelta(days=1)]
+    assert found.guessed == {WOKE_UP + timedelta(days=1)}
+    assert max(found.hours["heart_rate"]) == UP - HOUR
+    # A second visit agrees with the first.
+    notes.append((diary.tick(now), now))
+    found = digest(diary.records, Clock(diary.records, notes, now), None, now, UTC)
+    assert found.guessed == set()
+    assert max(found.hours["heart_rate"]) == UP + DAY - HOUR
 
 
 def test_nothing_is_measured_in_the_future(diary: Diary) -> None:
@@ -232,6 +269,54 @@ def test_a_ring_that_sleeps_on_its_charger(diary: Diary) -> None:
     assert read(diary).nights == {}
 
 
+def test_a_rest_on_the_charger_before_the_night(diary: Diary) -> None:
+    diary.sleep(BED - 10 * MINUTE, BED - 90 * MINUTE, BED - 20 * MINUTE)
+    diary.night(BED, UP)
+    assert read(diary).nights[WOKE_UP]["sleep_start"] == BED
+
+
+@pytest.mark.parametrize("ends", [[4.5, 8.0], [2.5, 5.2, 8.0]])
+def test_a_night_with_a_short_awakening(diary: Diary, ends: list[float]) -> None:
+    """The ring ends the sleep there, and begins another."""
+    start, asleep = BED, 0.0
+    for end in ends:
+        half_minutes = round((BED + end * HOUR - start) / 30)
+        diary.night(start, BED + end * HOUR, stages=[Stage.LIGHT] * half_minutes)
+        asleep += half_minutes / 120
+        start = BED + end * HOUR + 12 * MINUTE
+    night = read(diary).nights[WOKE_UP]
+    assert (night["sleep_start"], night["sleep_end"]) == (BED, UP)
+    assert night["time_in_bed"] == 8
+    assert night["time_asleep"] == pytest.approx(asleep, abs=0.01)
+    assert night["awake_in_bed"] == pytest.approx(0.2 * (len(ends) - 1), abs=0.01)
+
+
+def test_a_night_with_a_short_awakening_and_the_stages_of_a_part(diary: Diary) -> None:
+    """Half of the stages would pass for a short sleep."""
+    diary.night(BED, BED + 4 * HOUR, stages=[Stage.LIGHT] * 480)
+    diary.night(BED + 4.2 * HOUR, UP)
+    night = read(diary).nights[WOKE_UP]
+    assert night["time_in_bed"] == 8
+    assert "time_asleep" not in night
+    # Then the ring sends them for the whole night.
+    diary.stages(UP + 20 * MINUTE, STAGES)
+    assert read(diary).nights[WOKE_UP]["time_asleep"] == 7.67
+
+
+def test_two_sleeps_an_hour_apart(diary: Diary) -> None:
+    diary.night(BED, BED + 3.5 * HOUR)
+    diary.night(BED + 4.5 * HOUR, UP + HOUR)
+    assert read(diary).nights[WOKE_UP]["sleep_start"] == BED + 4.5 * HOUR
+
+
+def test_the_ring_changes_its_mind_about_the_start(diary: Diary) -> None:
+    """The same sleep twice is not twice as long."""
+    diary.night(BED, UP, stages=STAGES)
+    diary.sleep(UP + HOUR, BED + 20 * MINUTE, UP + 5 * MINUTE)
+    night = read(diary).nights[WOKE_UP]
+    assert (night["time_in_bed"], night["time_asleep"]) == (8, 7.67)
+
+
 def test_stages_belong_to_the_sleep_before_them(diary: Diary) -> None:
     """Two nights of the same length, and the stages of both."""
     other = [Stage.LIGHT] * 960
@@ -272,10 +357,12 @@ def test_stages_that_come_under_two_tags(diary: Diary) -> None:
     assert read(diary).nights[WOKE_UP]["time_asleep"] == 7.67
 
 
-def test_stages_with_a_page_missing(diary: Diary) -> None:
-    diary.night(BED, UP, stages=STAGES)
+@pytest.mark.parametrize("page", [0, 7])
+def test_stages_with_a_page_missing(diary: Diary, page: int) -> None:
+    """A Gen 3 sends whole pages, so without one they may still be long enough."""
+    diary.night(BED, UP, stages=STAGES + [Stage.AWAKE] * (-len(STAGES) % 52))
     diary.records = [
-        r for r in diary.records if not (r[1] == Kind.STAGES and r[2][0] == 7)
+        r for r in diary.records if not (r[1] == Kind.STAGES and r[2][0] == page)
     ]
     assert "time_asleep" not in read(diary).nights[WOKE_UP]
 
