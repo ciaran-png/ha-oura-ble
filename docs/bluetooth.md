@@ -13,13 +13,13 @@ shows the signal. Two or three feet can already be too far: another project
 | | |
 | --- | --- |
 | Bluetooth adapter in the Home Assistant machine | Not tested yet |
-| ESP32 as an ESPHome Bluetooth proxy | Another project [reads a Gen 3 this way](https://github.com/skontzias1/oura-ring-local-home-assistant). Not tested yet with this integration |
+| ESP32 as an ESPHome Bluetooth proxy | Another project [reads a Gen 3 this way](https://github.com/skontzias1/oura-ring-local-home-assistant). With this integration, one Oura Ring 4 was paired this way; a whole reading has not been seen yet |
 | Proxy that only listens | Does not work: Home Assistant has to connect to the ring |
 
 That project found out what it takes with an ESP32:
 
-- A ring that was reset first, and is no longer used with the Oura app. Whether a
-  ring that is in use with the app pairs with an ESP32 is not known yet. Do not
+- A ring that was reset first, and is no longer used with the Oura app. An Oura
+  Ring 4 that was in use with the app paired with an ESP32 without a reset. Do not
   reset yours for this integration: it needs the key that the app made.
 - A classic ESP32. An ESP32-C3 paired with the ring and never connected to it
   again.

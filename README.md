@@ -19,18 +19,19 @@ measurement under the hour in which it was made.
 
 ## How well is it tested?
 
-**It has not been tried with a real ring yet.** It is built on what other
+**No real ring has been read to the end yet.** One Oura Ring 4 was paired, the
+rest of the table is open. The integration is built on what other
 projects found out about the ring, see [Credits](#credits). The tests run it
 against a simulated ring, on Home Assistant 2026.10.4 and 2026.12.3.
 
 | With a real ring | Result |
 | --- | --- |
 | Oura Ring Gen 3 | Not tested yet |
-| Oura Ring 4 | Not tested yet |
+| Oura Ring 4 | Paired with its own key, on one ring. A whole reading has not been seen yet |
 | Oura Ring 5 | Not tested yet |
-| Next to the Oura app | Not tested yet |
+| Next to the Oura app | They take turns: while Home Assistant had the ring, the app could not connect. After Home Assistant let go, the app connected again without a new setup |
 | A night that the Oura app has not synced | Not tested yet |
-| Through an ESPHome Bluetooth proxy | Not tested yet |
+| Through an ESPHome Bluetooth proxy | Pairing worked with the ring next to the ESP32, and not from about 1.5 m (5 ft) away |
 | Through a Bluetooth adapter in the Home Assistant machine | Not tested yet |
 | Key finder, with a real backup | Not tested yet |
 
@@ -40,8 +41,9 @@ welcome, whether it works or not.
 ## Before you start
 
 - **The ring has to be paired with Home Assistant.** A ring that is in use with
-  the Oura app may refuse that, and the phone may lose its own pairing. If the
-  app matters to you, wait until this has been tested. More about it is in
+  the Oura app may refuse that, and the phone may lose its own pairing. On the
+  one ring tried so far the phone kept it. If the app matters to you, wait until
+  more is known. More about it is in
   [Bluetooth and pairing](docs/bluetooth.md).
 - **The ring talks to one device at a time.** The phone and Home Assistant take
   turns.

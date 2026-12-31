@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2, 2026-12-31
+
+- When Home Assistant cannot write to its storage folder, a ring can still be reloaded, disabled and removed without a restart. Home Assistant 2027.1 raises this error; earlier releases only log it.
+- README: what a first try with one Oura Ring 4 showed. It was paired through an ESP32, with its own key, and its phone found it again afterwards. While Home Assistant had the ring, the Oura app could not connect. A whole reading has not been seen yet.
+- The tests also pass on the beta of Home Assistant 2027.1.
+
 ## 0.1.1, 2026-12-29
 
 Repairs found by trying to break the first release with a simulated ring. It has still not been tried with a real one.
